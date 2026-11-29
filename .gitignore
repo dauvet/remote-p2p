@@ -1,4 +1,6 @@
 # Rust / Cargo build outputs
+win/
+mac/
 target/
 **/target/
 **/*.rs.bk
