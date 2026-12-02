@@ -479,10 +479,16 @@
       fetchState();
     }
 
-    const getInvoke = () =>
-      (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) ||
-      (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) ||
-      null;
+    const getInvoke = () => {
+      if (window.location.hostname === "127.0.0.1" && window.location.port === "51998") {
+        return null;
+      }
+      return (
+        (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) ||
+        (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) ||
+        null
+      );
+    };
 
     function syncOvershoot(val) {
       document.getElementById("overshootRange").value = val;
