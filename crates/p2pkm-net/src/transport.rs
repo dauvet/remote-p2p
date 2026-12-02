@@ -505,7 +505,11 @@ impl MeshNode {
             _ => return Err(NetError::Connection("expected Hello".into())),
         };
 
-        self.known_addrs.write().await.insert(remote_id, addr);
+        {
+            let mut known = self.known_addrs.write().await;
+            known.retain(|pid, a| *a != addr || *pid == remote_id);
+            known.insert(remote_id, addr);
+        }
         self.peers.write().await.insert(
             remote_id,
             PeerSession {
@@ -954,7 +958,12 @@ impl MeshNode {
                 }
             }
             debug!(?remote_id, "Peer stream loop closed");
-            me_stream.peers.write().await.remove(&remote_id);
+            let mut peers = me_stream.peers.write().await;
+            if let Some(sess) = peers.get(&remote_id) {
+                if sess.conn.stable_id() == conn_stream.stable_id() {
+                    peers.remove(&remote_id);
+                }
+            }
         });
 
         // Bidirectional stream loop (Chunked File Transfers)
@@ -1131,9 +1140,16 @@ impl MeshNode {
                 }
 
                 // 2. Reconnect to any known peer that is currently disconnected
+                //    (skip & prune stale PeerIds whose IP:Port already has a live connection under a newer PeerId)
                 let to_reconnect: Vec<(PeerId, SocketAddr)> = {
                     let peers = me.peers.read().await;
-                    let known = me.known_addrs.read().await;
+                    let mut known = me.known_addrs.write().await;
+                    let live_addrs: std::collections::HashSet<SocketAddr> = peers
+                        .values()
+                        .filter(|s| s.conn.close_reason().is_none())
+                        .map(|s| s.conn.remote_address())
+                        .collect();
+                    known.retain(|pid, addr| peers.contains_key(pid) || !live_addrs.contains(addr));
                     known
                         .iter()
                         .filter(|(pid, _)| !peers.contains_key(*pid))
