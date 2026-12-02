@@ -6,6 +6,7 @@ members = [
     "crates/p2pkm-engine",
     "crates/p2pkm-net",
     "crates/p2pkm-daemon",
+    "crates/p2premote-service",
 ]
 
 [workspace.package]

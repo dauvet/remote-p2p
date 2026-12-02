@@ -4,11 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "1. Building release binary..."
+echo "1. Building release binary (p2premote-ui)..."
 cargo build --release --manifest-path apps/p2pkm-ui/src-tauri/Cargo.toml
 
-BIN_PATH="apps/p2pkm-ui/src-tauri/target/release/p2pkm-ui"
-APP_NAME="Remote P2P.app"
+BIN_PATH="apps/p2pkm-ui/src-tauri/target/release/p2premote-ui"
+APP_NAME="P2P Remote.app"
 OUT_DIR="apps/p2pkm-ui/src-tauri/target/release/bundle/macos"
 APP_DIR="$OUT_DIR/$APP_NAME"
 
@@ -16,8 +16,8 @@ echo "2. Packaging $APP_NAME..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/p2pkm-ui"
-chmod +x "$APP_DIR/Contents/MacOS/p2pkm-ui"
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/p2premote-ui"
+chmod +x "$APP_DIR/Contents/MacOS/p2premote-ui"
 if [ -f "apps/p2pkm-ui/src-tauri/icons/icon.icns" ]; then
   cp "apps/p2pkm-ui/src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
 fi
@@ -30,17 +30,17 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>p2pkm-ui</string>
+  <string>p2premote-ui</string>
   <key>CFBundleIconFile</key>
   <string>icon.icns</string>
   <key>CFBundleIdentifier</key>
-  <string>com.remotep2p.mesh</string>
+  <string>com.p2premote.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Remote P2P</string>
+  <string>P2P Remote</string>
   <key>CFBundleDisplayName</key>
-  <string>Remote P2P</string>
+  <string>P2P Remote</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -63,4 +63,4 @@ echo "Done! App bundle created at:"
 echo "  $APP_DIR"
 echo ""
 echo "To install to /Applications, run:"
-echo "  rm -rf '/Applications/Remote P2P.app' && cp -R '$APP_DIR' '/Applications/Remote P2P.app'"
+echo "  rm -rf '/Applications/P2P Remote.app' && cp -R '$APP_DIR' '/Applications/P2P Remote.app'"

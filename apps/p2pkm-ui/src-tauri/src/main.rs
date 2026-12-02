@@ -382,9 +382,9 @@ async fn toggle_pause(state: tauri::State<'_, AppState>) -> Result<bool, String>
     if let Ok(guard) = state.pause_menu.lock() {
         if let Some(item) = guard.as_ref() {
             let label = if next {
-                "Resume Remote P2P"
+                "Resume P2P Remote"
             } else {
-                "Pause Remote P2P"
+                "Pause P2P Remote"
             };
             let _ = item.set_text(label);
         }
@@ -437,7 +437,7 @@ async fn exit_app(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> R
 }
 
 fn pid_file_path() -> PathBuf {
-    std::env::temp_dir().join("p2pkm-ui.pid")
+    std::env::temp_dir().join("p2premote-ui.pid")
 }
 
 /// Returns `true` if this process should continue starting, or `false` if an existing healthy
@@ -520,7 +520,7 @@ fn init_logging(config_path: &std::path::Path) -> PathBuf {
     let log_path = config_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
-        .join("p2pkm.log");
+        .join("p2premote.log");
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -563,7 +563,7 @@ fn main() {
     let peer_id: PeerId = *Uuid::new_v4().as_bytes();
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "p2pkm-node".into());
+        .unwrap_or_else(|_| "p2premote-node".into());
 
     let (local_node_init, local_rects_init, mut min_x, mut min_y, mut center_x, mut center_y) =
         compute_local_display_snapshot(peer_id, &hostname);
@@ -836,7 +836,7 @@ fn main() {
         hook_panic.trigger_panic();
         unpark_cursor();
     }));
-    info!("Starting Remote P2P");
+    info!("Starting P2P Remote");
     tauri::Builder::default()
         .manage(app_state)
         .setup(move |app| {
@@ -865,7 +865,7 @@ fn main() {
 
             let show = MenuItem::with_id(app, "show", "Show Control Center", true, None::<&str>)?;
             let pause_item =
-                MenuItem::with_id(app, "pause", "Pause Remote P2P", true, None::<&str>)?;
+                MenuItem::with_id(app, "pause", "Pause P2P Remote", true, None::<&str>)?;
             let panic = MenuItem::with_id(app, "panic", "Panic Reset (Local)", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &pause_item, &panic, &quit])?;
@@ -877,7 +877,7 @@ fn main() {
             let pause_item_ev = pause_item.clone();
             TrayIconBuilder::new()
                 .icon(build_tray_icon())
-                .tooltip("Remote P2P")
+                .tooltip("P2P Remote")
                 .menu(&menu)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {

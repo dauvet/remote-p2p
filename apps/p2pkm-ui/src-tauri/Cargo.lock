@@ -2527,7 +2527,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "p2pkm-ui"
+name = "p2premote-ui"
 version = "0.1.0"
 dependencies = [
  "p2pkm-engine",

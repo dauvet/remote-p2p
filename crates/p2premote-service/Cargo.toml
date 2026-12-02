@@ -1,0 +1,17 @@
+[package]
+name = "p2premote-service"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "p2premote-service"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }

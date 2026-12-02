@@ -3,6 +3,10 @@ name = "p2pkm-daemon"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "p2premote-daemon"
+path = "src/main.rs"
+
 [dependencies]
 p2pkm-proto = { path = "../p2pkm-proto" }
 p2pkm-hal = { path = "../p2pkm-hal" }

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Remote P2P",
+  "productName": "P2P Remote",
   "version": "0.1.0",
-  "identifier": "com.remotep2p.mesh",
+  "identifier": "com.p2premote.app",
   "build": {
     "frontendDist": "../dist"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Remote P2P",
+        "title": "P2P Remote",
         "width": 1020,
         "height": 680,
         "resizable": true

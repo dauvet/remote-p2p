@@ -20,7 +20,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
+    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::System::Threading::{
@@ -76,15 +76,30 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
-/// Returns `true` if the active Windows input desktop is accessible to this user-mode process.
-/// Returns `false` on the Lock Screen (`Winlogon` Secure Desktop), logged-out state, or UAC prompt,
-/// where `SendInput` and `GetCursorPos` are blocked by the Windows kernel.
+/// Attaches the current thread (must have no windows/hooks) to the active Windows input desktop.
+/// When running with `SYSTEM` privileges (via `p2premote-service`), this transparently switches the
+/// thread onto `Winlogon` (Lock Screen / Login Screen / UAC) so `SendInput` and `GetCursorPos` work!
+pub fn attach_thread_to_active_input_desktop() -> bool {
+    unsafe {
+        // 0x01FF = DESKTOP_READOBJECTS | CREATEWINDOW | CREATEMENU | HOOKCONTROL | JOURNALRECORD |
+        //          JOURNALPLAYBACK | ENUMERATE | WRITEOBJECTS | SWITCHDESKTOP
+        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x01FF)) {
+            Ok(hdesk) => {
+                let _ = SetThreadDesktop(hdesk);
+                let _ = CloseDesktop(hdesk);
+                get_cursor_pos().is_some()
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Returns `true` if the active Windows input desktop is accessible to this process.
 pub fn is_input_desktop_accessible() -> bool {
     if get_cursor_pos().is_none() {
         return false;
     }
     unsafe {
-        // DESKTOP_READOBJECTS (0x0001) fails with ACCESS_DENIED on Winlogon / Lock Screen / UAC
         match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x0001)) {
             Ok(hdesk) => {
                 let _ = CloseDesktop(hdesk);
@@ -319,16 +334,94 @@ pub fn run_hook_loop(ctrl: Arc<HookControl>, prod: Producer<RawInputEvent>) -> R
     Ok(())
 }
 
-#[derive(Default)]
+enum InjectorCmd {
+    SendInputs(Vec<INPUT>),
+    MoveAbs(i32, i32),
+    GetCursorPos(std::sync::mpsc::SyncSender<Option<(i32, i32)>>),
+    IsInteractive(std::sync::mpsc::SyncSender<bool>),
+}
+
 pub struct WinInputInjector {
     held_keys: Mutex<HashSet<u16>>,
     held_buttons: Mutex<HashSet<MouseButton>>,
+    tx: Mutex<std::sync::mpsc::Sender<InjectorCmd>>,
 }
 
 impl WinInputInjector {
     pub fn new() -> Arc<Self> {
         enable_per_monitor_dpi();
-        Arc::new(Self::default())
+        let (tx, rx) = std::sync::mpsc::channel::<InjectorCmd>();
+        std::thread::Builder::new()
+            .name("p2premote-win-injector".into())
+            .spawn(move || {
+                enable_per_monitor_dpi();
+                let mut last_attach = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(10))
+                    .unwrap_or_else(std::time::Instant::now);
+                while let Ok(cmd) = rx.recv() {
+                    // Re-attach to active input desktop when desktop switches (Default <-> Winlogon)
+                    if get_cursor_pos().is_none()
+                        || last_attach.elapsed() >= std::time::Duration::from_millis(500)
+                    {
+                        let _ = attach_thread_to_active_input_desktop();
+                        last_attach = std::time::Instant::now();
+                    }
+                    match cmd {
+                        InjectorCmd::SendInputs(inputs) => {
+                            if !inputs.is_empty() {
+                                unsafe {
+                                    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                                }
+                            }
+                        }
+                        InjectorCmd::MoveAbs(x, y) => unsafe {
+                            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                            let norm_x = (((x - vx) as f64 / vw as f64) * 65535.0).round() as i32;
+                            let norm_y = (((y - vy) as f64 / vh as f64) * 65535.0).round() as i32;
+                            let input = INPUT {
+                                r#type: INPUT_MOUSE,
+                                Anonymous: INPUT_0 {
+                                    mi: MOUSEINPUT {
+                                        dx: norm_x,
+                                        dy: norm_y,
+                                        mouseData: 0,
+                                        dwFlags: MOUSEEVENTF_MOVE
+                                            | MOUSEEVENTF_ABSOLUTE
+                                            | MOUSEEVENTF_VIRTUALDESK,
+                                        time: 0,
+                                        dwExtraInfo: INJECTED_MAGIC_TAG,
+                                    },
+                                },
+                            };
+                            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                        },
+                        InjectorCmd::GetCursorPos(reply) => {
+                            let _ = reply.send(get_cursor_pos());
+                        }
+                        InjectorCmd::IsInteractive(reply) => {
+                            let ok = get_cursor_pos().is_some()
+                                || attach_thread_to_active_input_desktop();
+                            let _ = reply.send(ok && is_input_desktop_accessible());
+                        }
+                    }
+                }
+            })
+            .expect("Failed to spawn Windows injector thread");
+
+        Arc::new(Self {
+            held_keys: Mutex::new(HashSet::new()),
+            held_buttons: Mutex::new(HashSet::new()),
+            tx: Mutex::new(tx),
+        })
+    }
+
+    fn send_cmd(&self, cmd: InjectorCmd) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(cmd);
+        }
     }
 }
 
@@ -347,33 +440,11 @@ impl InputInjector for WinInputInjector {
                 },
             },
         };
-        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        self.send_cmd(InjectorCmd::SendInputs(vec![input]));
     }
 
     fn inject_mouse_abs(&self, x: i32, y: i32) {
-        unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-            let norm_x = (((x - vx) as f64 / vw as f64) * 65535.0).round() as i32;
-            let norm_y = (((y - vy) as f64 / vh as f64) * 65535.0).round() as i32;
-
-            let input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: norm_x,
-                        dy: norm_y,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: INJECTED_MAGIC_TAG,
-                    },
-                },
-            };
-            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-        }
+        self.send_cmd(InjectorCmd::MoveAbs(x, y));
     }
 
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) {
@@ -410,7 +481,7 @@ impl InputInjector for WinInputInjector {
                 },
             },
         };
-        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        self.send_cmd(InjectorCmd::SendInputs(vec![input]));
     }
 
     fn inject_mouse_scroll(&self, dx: i32, dy: i32) {
@@ -446,7 +517,7 @@ impl InputInjector for WinInputInjector {
             });
         }
         if !inputs.is_empty() {
-            unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            self.send_cmd(InjectorCmd::SendInputs(inputs));
         }
     }
 
@@ -479,7 +550,7 @@ impl InputInjector for WinInputInjector {
                     },
                 },
             };
-            unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+            self.send_cmd(InjectorCmd::SendInputs(vec![input]));
         }
     }
 
@@ -495,11 +566,20 @@ impl InputInjector for WinInputInjector {
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
-        get_cursor_pos()
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.send_cmd(InjectorCmd::GetCursorPos(reply_tx));
+        reply_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .ok()
+            .flatten()
     }
 
     fn is_desktop_interactive(&self) -> bool {
-        is_input_desktop_accessible()
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.send_cmd(InjectorCmd::IsInteractive(reply_tx));
+        reply_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .unwrap_or(false)
     }
 }
 
