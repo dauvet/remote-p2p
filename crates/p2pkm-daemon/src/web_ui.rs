@@ -76,32 +76,38 @@ pub fn os_label(os: OsKind) -> &'static str {
     }
 }
 
-pub fn rebuild_desktop_from_config(
+pub async fn sync_desktop_from_peers(
     cfg: &AppConfig,
     local_node: &PeerDisplayNode,
+    node: &MeshNode,
     vd: &mut VirtualDesktop,
 ) {
     let mut new_nodes = vec![local_node.clone()];
-    for existing in &vd.nodes {
-        if existing.peer_id == local_node.peer_id {
-            continue;
-        }
-        let mut updated = existing.clone();
+    for (pid, hostname, _os, _addr, lw, lh, pw, ph, _rects) in node.peer_display_summaries().await {
         let placement = cfg
             .peer_placements
-            .get(&existing.hostname)
+            .get(&hostname)
             .copied()
             .unwrap_or_default();
-        let (pw, ph) = match placement {
-            PeerPlacement::Left | PeerPlacement::Right => (updated.logical_w, local_node.logical_h),
-            PeerPlacement::Top | PeerPlacement::Bottom => (local_node.logical_w, updated.logical_h),
+        let peer_w = (lw as f32).max(1.0);
+        let peer_h = match placement {
+            PeerPlacement::Left | PeerPlacement::Right => (lh as f32).max(local_node.logical_h),
+            PeerPlacement::Top | PeerPlacement::Bottom => (lh as f32).max(1.0),
         };
-        updated.logical_w = pw;
-        updated.logical_h = ph;
-        let (cx, cy) = cfg.compute_peer_canvas_pos(local_node, &existing.hostname, pw, ph);
-        updated.canvas_x = cx;
-        updated.canvas_y = cy;
-        new_nodes.push(updated);
+        let (cx, cy) = cfg.compute_peer_canvas_pos(local_node, &hostname, peer_w, peer_h);
+        new_nodes.push(PeerDisplayNode {
+            peer_id: pid,
+            hostname,
+            canvas_x: cx,
+            canvas_y: cy,
+            logical_w: peer_w,
+            logical_h: peer_h,
+            physical_w: pw.max(1),
+            physical_h: ph.max(1),
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        });
     }
     vd.nodes = new_nodes;
 }
@@ -156,6 +162,10 @@ pub fn spawn_web_ui(
                     }
                     ("GET", "/api/state") => {
                         let cfg = config.read().await.clone();
+                        {
+                            let mut vd = desktop.write().await;
+                            sync_desktop_from_peers(&cfg, &local_node, &node, &mut vd).await;
+                        }
                         let peers = node
                             .peer_display_summaries()
                             .await
@@ -223,7 +233,7 @@ pub fn spawn_web_ui(
                             cfg.peer_placements.insert(req.hostname, req.placement);
                             let _ = cfg.save_to(&config_path);
                             let mut vd = desktop.write().await;
-                            rebuild_desktop_from_config(&cfg, &local_node, &mut vd);
+                            sync_desktop_from_peers(&cfg, &local_node, &node, &mut vd).await;
                         }
                         write_http(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await;
                     }

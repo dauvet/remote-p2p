@@ -81,33 +81,26 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
 /// thread onto `Winlogon` (Lock Screen / Login Screen / UAC) so `SendInput` and `GetCursorPos` work!
 pub fn attach_thread_to_active_input_desktop() -> bool {
     unsafe {
-        // 0x01FF = DESKTOP_READOBJECTS | CREATEWINDOW | CREATEMENU | HOOKCONTROL | JOURNALRECORD |
-        //          JOURNALPLAYBACK | ENUMERATE | WRITEOBJECTS | SWITCHDESKTOP
-        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x01FF)) {
-            Ok(hdesk) => {
+        // Try standard interactive desktop access first, then read-only fallback
+        let access_modes = [0x008B_u32, 0x01FF_u32, 0x0001_u32];
+        for access in access_modes {
+            if let Ok(hdesk) =
+                OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(access))
+            {
                 let _ = SetThreadDesktop(hdesk);
                 let _ = CloseDesktop(hdesk);
-                get_cursor_pos().is_some()
+                if get_cursor_pos().is_some() {
+                    return true;
+                }
             }
-            Err(_) => false,
         }
+        get_cursor_pos().is_some()
     }
 }
 
 /// Returns `true` if the active Windows input desktop is accessible to this process.
 pub fn is_input_desktop_accessible() -> bool {
-    if get_cursor_pos().is_none() {
-        return false;
-    }
-    unsafe {
-        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x0001)) {
-            Ok(hdesk) => {
-                let _ = CloseDesktop(hdesk);
-                true
-            }
-            Err(_) => false,
-        }
-    }
+    get_cursor_pos().is_some()
 }
 
 pub fn set_cursor_pos(x: i32, y: i32) {
@@ -404,7 +397,7 @@ impl WinInputInjector {
                         InjectorCmd::IsInteractive(reply) => {
                             let ok = get_cursor_pos().is_some()
                                 || attach_thread_to_active_input_desktop();
-                            let _ = reply.send(ok && is_input_desktop_accessible());
+                            let _ = reply.send(ok);
                         }
                     }
                 }

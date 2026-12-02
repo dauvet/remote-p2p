@@ -331,10 +331,17 @@ async fn main() {
 
     let mut was_suppressed = false;
     let mut last_focus_req = std::time::Instant::now() - Duration::from_secs(1);
+    let mut last_sync = std::time::Instant::now() - Duration::from_secs(5);
     let mut outgoing_overshoot: i32 = 0;
 
     loop {
         tokio::time::sleep(Duration::from_millis(2)).await;
+        if last_sync.elapsed() >= Duration::from_secs(1) {
+            last_sync = std::time::Instant::now();
+            let cfg_r = config_state.read().await.clone();
+            let mut vd = desktop.write().await;
+            web_ui::sync_desktop_from_peers(&cfg_r, &local_node, &node, &mut vd).await;
+        }
         let is_suppressed = hook_ctrl.is_suppressed();
         if is_suppressed && !was_suppressed {
             outgoing_overshoot = 0;
@@ -356,11 +363,18 @@ async fn main() {
                 RawInputEvent::MouseButton { pressed: true, .. } if !is_suppressed => {
                     node.preempt_if_controlled().await;
                 }
+                RawInputEvent::Key { pressed: true, .. } if !is_suppressed => {
+                    node.preempt_if_controlled().await;
+                }
                 RawInputEvent::MouseMove { dx, dy, abs_x, abs_y } if !is_suppressed => {
                     if dx.abs() + dy.abs() >= 20 {
                         node.preempt_if_controlled().await;
                     }
-                    if last_focus_req.elapsed() >= Duration::from_millis(200) {
+                    let allow_out = config_state.read().await.allow_outgoing;
+                    if !node.is_paused()
+                        && allow_out
+                        && last_focus_req.elapsed() >= Duration::from_millis(200)
+                    {
                         let crossing = desktop.read().await.detect_edge_crossing(
                             peer_id,
                             abs_x - min_x,
@@ -374,7 +388,7 @@ async fn main() {
                                 p2pkm_proto::ScreenEdge::Top => dy.max(0),
                                 p2pkm_proto::ScreenEdge::Bottom => (-dy).max(0),
                             };
-                            outgoing_overshoot += push.max(1);
+                            outgoing_overshoot += push.max(8);
                             let limit = outgoing_overshoot_limit.load(Ordering::Relaxed);
                             if outgoing_overshoot >= limit {
                                 outgoing_overshoot = 0;
