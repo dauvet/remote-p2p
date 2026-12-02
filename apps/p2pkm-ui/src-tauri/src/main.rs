@@ -567,7 +567,7 @@ fn is_service_daemon_running() -> bool {
 
 /// Thin-client UI mode: attaches the native P2P Remote window & System Tray directly to the
 /// running `P2PRemoteService` daemon (`http://127.0.0.1:51998`) without duplicating QUIC/hooks.
-fn run_service_client_ui() {
+fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
     info!("Detected P2PRemoteService on 127.0.0.1:51998 -> launching P2P Remote in Service-Client UI mode");
     tauri::Builder::default()
         .setup(|app| {
@@ -635,7 +635,7 @@ fn run_service_client_ui() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri service-client UI");
 }
 
@@ -647,8 +647,9 @@ fn main() {
     let log_path = init_logging(&config_path);
     info!(?log_path, "Initialized persistent logging");
 
+    let tauri_context = tauri::generate_context!();
     if is_service_daemon_running() {
-        run_service_client_ui();
+        run_service_client_ui(tauri_context);
         return;
     }
 
@@ -1033,6 +1034,6 @@ fn main() {
             set_language,
             exit_app
         ])
-        .run(tauri::generate_context!())
+        .run(tauri_context)
         .expect("error while running tauri application");
 }
