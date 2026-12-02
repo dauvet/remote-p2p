@@ -1049,7 +1049,7 @@ impl MeshNode {
             let mut interval = tokio::time::interval(Duration::from_millis(100));
             loop {
                 interval.tick().await;
-                let (is_controlling, target, epoch) = {
+                let (is_controlling, is_controlled, target, epoch) = {
                     let mut fsm = me.fsm.lock().await;
                     if fsm.check_lease_timeout(Instant::now()) {
                         warn!("Lease/Heartbeat timed out -> reclaiming LOCAL control & releasing held keys");
@@ -1062,10 +1062,16 @@ impl MeshNode {
                     match fsm.state {
                         FocusState::Controlling {
                             target_peer, epoch, ..
-                        } => (true, Some(target_peer), epoch),
-                        _ => (false, None, fsm.epoch),
+                        } => (true, false, Some(target_peer), epoch),
+                        FocusState::Controlled { .. } => (false, true, None, fsm.epoch),
+                        FocusState::Local => (false, false, None, fsm.epoch),
                     }
                 };
+                if is_controlled && !me.injector.is_desktop_interactive() {
+                    warn!("Local desktop became locked/non-interactive while CONTROLLED -> revoking focus back to peer");
+                    *me.controlled_entry.lock().await = None;
+                    me.revoke_focus(2).await;
+                }
                 if is_controlling {
                     if let Some(peer) = target {
                         if let Some(sess) = me.peers.read().await.get(&peer).cloned() {
@@ -1175,7 +1181,12 @@ impl MeshNode {
                 entry_edge,
                 edge_ratio,
             } => {
-                if self.is_paused() {
+                if self.is_paused() || !self.injector.is_desktop_interactive() {
+                    warn!(
+                        paused = self.is_paused(),
+                        interactive = self.injector.is_desktop_interactive(),
+                        "Rejecting FocusRequest: node is paused or on locked/secure desktop"
+                    );
                     let _ = send_reliable(
                         conn,
                         &Packet::FocusReject {
@@ -1295,6 +1306,12 @@ impl MeshNode {
                     .await
                     .refresh_controlled_activity(remote_id, Instant::now());
                 if active {
+                    if !self.injector.is_desktop_interactive() {
+                        warn!("Desktop locked/non-interactive during MouseMove -> revoking focus");
+                        *self.controlled_entry.lock().await = None;
+                        self.revoke_focus(2).await;
+                        return;
+                    }
                     let prev_pos = self.injector.cursor_pos();
                     self.injector.inject_mouse_move(dx as i32, dy as i32);
                     if let Some((cx, cy)) = self.injector.cursor_pos() {
@@ -1985,5 +2002,65 @@ mod tests {
         assert_eq!(std::fs::read(&nested).unwrap(), b"hello cross-os!");
 
         let _ = std::fs::remove_dir_all(&src_root);
+    }
+
+    #[tokio::test]
+    async fn locked_desktop_rejects_focus_and_revokes_mid_session() {
+        let peer_mac = [0xAAu8; 16];
+        let peer_win = [0xBBu8; 16];
+        let ctrl_mac = HookControl::new();
+        let inj_mac = MockInputHal::new();
+        let ctrl_win = HookControl::new();
+        let inj_win = MockInputHal::new();
+
+        let mac = MeshNode::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_mac,
+            OsKind::MacOS,
+            "MAC".into(),
+            ctrl_mac.clone(),
+            inj_mac,
+        )
+        .await
+        .unwrap();
+        let win = MeshNode::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_win,
+            OsKind::Windows,
+            "WIN".into(),
+            ctrl_win,
+            inj_win.clone(),
+        )
+        .await
+        .unwrap();
+
+        mac.connect_peer(win.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 1. Windows is already on Lock Screen -> FocusRequest from Mac must be rejected immediately
+        inj_win.desktop_interactive.store(false, Ordering::Relaxed);
+        mac.request_focus(peer_win, ScreenEdge::Left, 0.5)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(mac.focus_state().await, FocusState::Local);
+        assert_eq!(win.focus_state().await, FocusState::Local);
+        assert!(!ctrl_mac.is_suppressed());
+
+        // 2. Windows unlocks -> Mac takes control -> Windows locks mid-session -> Mac must auto-recover to Local
+        inj_win.desktop_interactive.store(true, Ordering::Relaxed);
+        mac.request_focus(peer_win, ScreenEdge::Left, 0.5)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(matches!(mac.focus_state().await, FocusState::Controlling { .. }));
+        assert!(ctrl_mac.is_suppressed());
+
+        // Simulate Win+L Lock Screen mid-session
+        inj_win.desktop_interactive.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(win.focus_state().await, FocusState::Local);
+        assert_eq!(mac.focus_state().await, FocusState::Local);
+        assert!(!ctrl_mac.is_suppressed());
     }
 }

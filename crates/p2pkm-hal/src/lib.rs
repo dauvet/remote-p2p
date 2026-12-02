@@ -92,6 +92,11 @@ pub trait InputInjector: Send + Sync {
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         None
     }
+    /// Returns `false` when the OS is on a locked / secure desktop (e.g. Windows Lock Screen / UAC)
+    /// where user-mode input injection is blocked by the kernel.
+    fn is_desktop_interactive(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,11 +150,22 @@ impl ClipboardProvider for MockClipboard {
 }
 
 /// Deterministic mock injector for unit & integration tests.
-#[derive(Default)]
 pub struct MockInputHal {
     pub events: Mutex<Vec<RawInputEvent>>,
     pub release_all_count: Mutex<u32>,
     pub pos: Mutex<(i32, i32)>,
+    pub desktop_interactive: AtomicBool,
+}
+
+impl Default for MockInputHal {
+    fn default() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            release_all_count: Mutex::new(0),
+            pos: Mutex::new((0, 0)),
+            desktop_interactive: AtomicBool::new(true),
+        }
+    }
 }
 
 impl MockInputHal {
@@ -189,7 +205,15 @@ impl InputInjector for MockInputHal {
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
-        Some(*self.pos.lock().unwrap())
+        if self.desktop_interactive.load(Ordering::Relaxed) {
+            Some(*self.pos.lock().unwrap())
+        } else {
+            None
+        }
+    }
+
+    fn is_desktop_interactive(&self) -> bool {
+        self.desktop_interactive.load(Ordering::Relaxed)
     }
 
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) {

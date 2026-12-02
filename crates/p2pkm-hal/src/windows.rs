@@ -19,6 +19,9 @@ use windows::Win32::System::DataExchange::{
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
+};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -69,6 +72,25 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
             Some((pt.x, pt.y))
         } else {
             None
+        }
+    }
+}
+
+/// Returns `true` if the active Windows input desktop is accessible to this user-mode process.
+/// Returns `false` on the Lock Screen (`Winlogon` Secure Desktop), logged-out state, or UAC prompt,
+/// where `SendInput` and `GetCursorPos` are blocked by the Windows kernel.
+pub fn is_input_desktop_accessible() -> bool {
+    if get_cursor_pos().is_none() {
+        return false;
+    }
+    unsafe {
+        // DESKTOP_READOBJECTS (0x0001) fails with ACCESS_DENIED on Winlogon / Lock Screen / UAC
+        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x0001)) {
+            Ok(hdesk) => {
+                let _ = CloseDesktop(hdesk);
+                true
+            }
+            Err(_) => false,
         }
     }
 }
@@ -474,6 +496,10 @@ impl InputInjector for WinInputInjector {
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         get_cursor_pos()
+    }
+
+    fn is_desktop_interactive(&self) -> bool {
+        is_input_desktop_accessible()
     }
 }
 
