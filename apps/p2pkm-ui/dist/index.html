@@ -809,7 +809,11 @@
       if (invoke) {
         isPaused = await invoke("toggle_pause");
       } else {
-        isPaused = !isPaused;
+        const res = await fetch("/api/pause", { method: "POST" });
+        if (res.ok) {
+          const j = await res.json();
+          isPaused = !!j.paused;
+        }
       }
       updatePauseUi();
       showToast(isPaused ? t.toastPaused : t.toastResumed);
@@ -847,6 +851,8 @@
         const invoke = getInvoke();
         if (invoke) {
           await invoke("refresh_peers");
+        } else {
+          await fetch("/api/peers/refresh", { method: "POST" });
         }
         lastPeersKey = "";
         await fetchState();

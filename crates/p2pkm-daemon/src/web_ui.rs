@@ -20,14 +20,25 @@ struct UiPeer {
     hostname: String,
     os: &'static str,
     addr: String,
+    logical_w: u32,
+    logical_h: u32,
+    physical_w: u32,
+    physical_h: u32,
+    display_count: usize,
+    displays: Vec<p2pkm_proto::RemoteDisplayRect>,
 }
 
 #[derive(Serialize)]
 struct UiStateResponse {
     hostname: String,
     os: &'static str,
+    actual_port: u16,
     local_resolution: String,
+    local_display_count: usize,
+    local_displays: Vec<p2pkm_proto::RemoteDisplayRect>,
     focus_state: String,
+    paused: bool,
+    accessibility_ok: bool,
     config: AppConfig,
     peers: Vec<UiPeer>,
 }
@@ -38,6 +49,7 @@ struct ConfigUpdateReq {
     overshoot_px: i32,
     keymap_mode: KeyMapMode,
     custom_keymap: Option<CustomKeyMap>,
+    allow_outgoing: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -145,14 +157,22 @@ pub fn spawn_web_ui(
                     ("GET", "/api/state") => {
                         let cfg = config.read().await.clone();
                         let peers = node
-                            .peer_summaries()
+                            .peer_display_summaries()
                             .await
                             .into_iter()
-                            .map(|(_, hostname, os, addr)| UiPeer {
-                                hostname,
-                                os: os_label(os),
-                                addr: addr.to_string(),
-                            })
+                            .map(
+                                |(_, hostname, os, addr, lw, lh, pw, ph, displays)| UiPeer {
+                                    hostname,
+                                    os: os_label(os),
+                                    addr: addr.to_string(),
+                                    logical_w: lw,
+                                    logical_h: lh,
+                                    physical_w: pw,
+                                    physical_h: ph,
+                                    display_count: displays.len().max(1),
+                                    displays,
+                                },
+                            )
                             .collect();
                         let fstate = match node.focus_state().await {
                             FocusState::Local => "Local".to_string(),
@@ -162,11 +182,16 @@ pub fn spawn_web_ui(
                         let resp = UiStateResponse {
                             hostname: node.hostname.clone(),
                             os: os_label(node.os),
+                            actual_port: node.local_addr().port(),
                             local_resolution: format!(
                                 "{}x{}",
                                 local_node.physical_w, local_node.physical_h
                             ),
+                            local_display_count: 1,
+                            local_displays: Vec::new(),
                             focus_state: fstate,
+                            paused: node.is_paused(),
+                            accessibility_ok: true,
                             config: cfg,
                             peers,
                         };
@@ -181,6 +206,9 @@ pub fn spawn_web_ui(
                             cfg.keymap_mode = upd.keymap_mode;
                             if let Some(ck) = upd.custom_keymap {
                                 cfg.custom_keymap = ck;
+                            }
+                            if let Some(ao) = upd.allow_outgoing {
+                                cfg.allow_outgoing = ao;
                             }
                             overshoot_limit.store(cfg.overshoot_px, Ordering::Relaxed);
                             node.set_return_overshoot_px(cfg.overshoot_px);
@@ -218,6 +246,19 @@ pub fn spawn_web_ui(
                     }
                     ("POST", "/api/panic") => {
                         node.revoke_focus(1).await;
+                        write_http(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await;
+                    }
+                    ("POST", "/api/pause") => {
+                        let next = !node.is_paused();
+                        node.set_paused(next);
+                        if next {
+                            node.revoke_focus(1).await;
+                        }
+                        let resp = format!(r#"{{"paused":{next}}}"#);
+                        write_http(&mut stream, "200 OK", "application/json", &resp).await;
+                    }
+                    ("POST", "/api/peers/refresh") => {
+                        node.refresh_peers().await;
                         write_http(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await;
                     }
                     ("POST", "/api/language") => {

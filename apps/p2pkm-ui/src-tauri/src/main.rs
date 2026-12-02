@@ -549,6 +549,96 @@ fn init_logging(config_path: &std::path::Path) -> PathBuf {
     log_path
 }
 
+fn post_local_service_api(path: &str) {
+    use std::io::Write;
+    let addr: SocketAddr = "127.0.0.1:51998".parse().unwrap();
+    if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:51998\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(req.as_bytes());
+    }
+}
+
+fn is_service_daemon_running() -> bool {
+    let addr: SocketAddr = "127.0.0.1:51998".parse().unwrap();
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+/// Thin-client UI mode: attaches the native P2P Remote window & System Tray directly to the
+/// running `P2PRemoteService` daemon (`http://127.0.0.1:51998`) without duplicating QUIC/hooks.
+fn run_service_client_ui() {
+    info!("Detected P2PRemoteService on 127.0.0.1:51998 -> launching P2P Remote in Service-Client UI mode");
+    tauri::Builder::default()
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(url) = "http://127.0.0.1:51998".parse() {
+                    let _ = win.navigate(url);
+                }
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+
+            let app_handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("p2premote-single-instance".into())
+                .spawn(move || {
+                    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:51997") {
+                        for stream in listener.incoming().flatten() {
+                            drop(stream);
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.unminimize();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    }
+                })
+                .ok();
+
+            let show = MenuItem::with_id(app, "show", "Show Control Center", true, None::<&str>)?;
+            let pause =
+                MenuItem::with_id(app, "pause", "Pause / Resume P2P Remote", true, None::<&str>)?;
+            let panic = MenuItem::with_id(app, "panic", "Panic Reset (Local)", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Close UI (Keep Service)", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &pause, &panic, &quit])?;
+
+            TrayIconBuilder::new()
+                .icon(build_tray_icon())
+                .tooltip("P2P Remote (Service Connected)")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "pause" => {
+                        std::thread::spawn(|| post_local_service_api("/api/pause"));
+                    }
+                    "panic" => {
+                        std::thread::spawn(|| post_local_service_api("/api/panic"));
+                    }
+                    "quit" => {
+                        let _ = std::fs::remove_file(pid_file_path());
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri service-client UI");
+}
+
 fn main() {
     if !ensure_single_instance() {
         return;
@@ -556,6 +646,11 @@ fn main() {
     let config_path = AppConfig::default_path();
     let log_path = init_logging(&config_path);
     info!(?log_path, "Initialized persistent logging");
+
+    if is_service_daemon_running() {
+        run_service_client_ui();
+        return;
+    }
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let cfg = AppConfig::load_from(&config_path);
