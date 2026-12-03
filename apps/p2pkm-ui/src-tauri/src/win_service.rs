@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,12 +17,13 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-    SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+    SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
     SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess,
@@ -57,19 +59,42 @@ fn log_line(msg: &str) {
     }
 }
 
-/// Checks current Windows Service state: "running", "stopped", or "not_installed".
+fn hidden_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW.0);
+    cmd
+}
+
+/// Checks current Windows Service state directly via Win32 SCM API (zero child processes, no console flash):
+/// returns "running", "stopped", or "not_installed".
 pub fn query_service_status() -> &'static str {
-    let Ok(out) = Command::new("sc.exe").args(["query", SERVICE_NAME]).output() else {
-        return "not_installed";
-    };
-    if !out.status.success() {
-        return "not_installed";
-    }
-    let txt = String::from_utf8_lossy(&out.stdout);
-    if txt.contains("RUNNING") {
-        "running"
-    } else {
-        "stopped"
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return "not_installed";
+        };
+        let name_w = to_wide(SERVICE_NAME);
+        let svc_res = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS);
+        let state = match svc_res {
+            Ok(svc) => {
+                let mut status = SERVICE_STATUS::default();
+                let res = if QueryServiceStatus(svc, &mut status).is_ok() {
+                    if status.dwCurrentState == SERVICE_RUNNING
+                        || status.dwCurrentState == SERVICE_START_PENDING
+                    {
+                        "running"
+                    } else {
+                        "stopped"
+                    }
+                } else {
+                    "stopped"
+                };
+                let _ = CloseServiceHandle(svc);
+                res
+            }
+            Err(_) => "not_installed",
+        };
+        let _ = CloseServiceHandle(scm);
+        state
     }
 }
 
@@ -108,9 +133,9 @@ pub fn install_and_start_service() -> Result<(), String> {
     let _ = std::fs::create_dir_all(&install_dir);
 
     // Stop & remove any previous service instance
-    let _ = Command::new("sc.exe").args(["stop", SERVICE_NAME]).output();
+    let _ = hidden_cmd("sc.exe").args(["stop", SERVICE_NAME]).output();
     std::thread::sleep(Duration::from_millis(800));
-    let _ = Command::new("sc.exe").args(["delete", SERVICE_NAME]).output();
+    let _ = hidden_cmd("sc.exe").args(["delete", SERVICE_NAME]).output();
     std::thread::sleep(Duration::from_millis(500));
 
     // Copy self into Program Files (skip if already running from that exact path)
@@ -125,7 +150,7 @@ pub fn install_and_start_service() -> Result<(), String> {
     }
 
     let bin_path = format!("\"{}\" --service", target_exe.display());
-    let create = Command::new("sc.exe")
+    let create = hidden_cmd("sc.exe")
         .args([
             "create",
             SERVICE_NAME,
@@ -146,7 +171,7 @@ pub fn install_and_start_service() -> Result<(), String> {
         return Err(msg);
     }
 
-    let _ = Command::new("sc.exe")
+    let _ = hidden_cmd("sc.exe")
         .args([
             "description",
             SERVICE_NAME,
@@ -154,10 +179,10 @@ pub fn install_and_start_service() -> Result<(), String> {
         ])
         .output();
 
-    let _ = Command::new("netsh")
+    let _ = hidden_cmd("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", "name=P2P Remote Service"])
         .output();
-    let _ = Command::new("netsh")
+    let _ = hidden_cmd("netsh")
         .args([
             "advfirewall",
             "firewall",
@@ -172,7 +197,7 @@ pub fn install_and_start_service() -> Result<(), String> {
         ])
         .output();
 
-    let start = Command::new("sc.exe")
+    let start = hidden_cmd("sc.exe")
         .args(["start", SERVICE_NAME])
         .output()
         .map_err(|e| e.to_string())?;
@@ -189,10 +214,10 @@ pub fn install_and_start_service() -> Result<(), String> {
 /// Runs inside an elevated (`--uninstall-service`) process.
 pub fn uninstall_service() {
     log_line("Running --uninstall-service...");
-    let _ = Command::new("sc.exe").args(["stop", SERVICE_NAME]).output();
+    let _ = hidden_cmd("sc.exe").args(["stop", SERVICE_NAME]).output();
     std::thread::sleep(Duration::from_millis(800));
-    let _ = Command::new("sc.exe").args(["delete", SERVICE_NAME]).output();
-    let _ = Command::new("netsh")
+    let _ = hidden_cmd("sc.exe").args(["delete", SERVICE_NAME]).output();
+    let _ = hidden_cmd("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", "name=P2P Remote Service"])
         .output();
     log_line("P2PRemoteService uninstalled.");

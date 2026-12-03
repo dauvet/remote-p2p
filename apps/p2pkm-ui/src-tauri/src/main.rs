@@ -431,12 +431,14 @@ async fn install_service(app: tauri::AppHandle, state: tauri::State<'_, AppState
         state.node.revoke_focus(1).await;
         let _ = std::fs::remove_file(pid_file_path());
         if let Ok(exe) = std::env::current_exe() {
+            use std::os::windows::process::CommandExt;
             let cmd = format!(
                 "Start-Sleep -Milliseconds 2500; Start-Process '{}'",
                 exe.display()
             );
             let _ = std::process::Command::new("powershell")
                 .args(["-WindowStyle", "Hidden", "-Command", &cmd])
+                .creation_flags(0x0800_0000)
                 .spawn();
         }
         app.exit(0);
@@ -512,9 +514,13 @@ fn ensure_single_instance() -> bool {
         if let Ok(old_pid) = pid_str.trim().parse::<u32>() {
             if old_pid != std::process::id() {
                 #[cfg(target_os = "windows")]
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/PID", &old_pid.to_string()])
-                    .output();
+                {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/PID", &old_pid.to_string()])
+                        .creation_flags(0x0800_0000)
+                        .output();
+                }
                 #[cfg(not(target_os = "windows"))]
                 let _ = std::process::Command::new("kill")
                     .args(["-9", &old_pid.to_string()])
