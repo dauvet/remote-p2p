@@ -16,7 +16,7 @@ mod win_service {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
-        TokenSessionId, TOKEN_ALL_ACCESS,
+        TokenSessionId, TokenUIAccess, TOKEN_ALL_ACCESS,
     };
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::{
@@ -156,6 +156,18 @@ mod win_service {
                 return None;
             }
 
+            // Enable TokenUIAccess=1 (allowed for LocalSystem / SE_TCB_NAME) so SendInput
+            // can inject into Windows 11 LogonUI.exe password box and elevated UAC windows!
+            let ui_access: u32 = 1;
+            if let Err(e) = SetTokenInformation(
+                dup_token,
+                TokenUIAccess,
+                (&ui_access as *const u32) as *const std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            ) {
+                log_line(&format!("Warning: SetTokenInformation(TokenUIAccess=1) failed: {e}"));
+            }
+
             let mut desktop_w = to_wide("winsta0\\default");
             let mut cmd_w = to_wide(&format!("\"{}\"", exe.display()));
             let mut si = STARTUPINFOW::default();
@@ -228,8 +240,8 @@ mod win_service {
 
         while !STOP_REQUESTED.load(Ordering::SeqCst) {
             let active_sid = WTSGetActiveConsoleSessionId();
-            let session_switched =
-                SESSION_CHANGED.swap(false, Ordering::SeqCst) || active_sid != current_session;
+            let _ = SESSION_CHANGED.swap(false, Ordering::SeqCst);
+            let session_switched = active_sid != current_session;
 
             if active_sid != 0xFFFF_FFFF && (session_switched || !is_worker_alive(&worker)) {
                 kill_worker(&mut worker);

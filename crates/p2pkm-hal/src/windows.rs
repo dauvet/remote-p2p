@@ -348,6 +348,7 @@ impl WinInputInjector {
             .name("p2premote-win-injector".into())
             .spawn(move || {
                 enable_per_monitor_dpi();
+                let mut send_denied_until: Option<std::time::Instant> = None;
                 while let Ok(cmd) = rx.recv() {
                     // Only switch thread desktop when the current desktop is inaccessible (Default <-> Winlogon)
                     if get_cursor_pos().is_none() {
@@ -365,6 +366,10 @@ impl WinInputInjector {
                                         let retry =
                                             SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
                                         if retry == 0 {
+                                            send_denied_until = Some(
+                                                std::time::Instant::now()
+                                                    + std::time::Duration::from_secs(1),
+                                            );
                                             tracing::warn!(%err, "WinInputInjector SendInput returned 0 even after desktop re-attach");
                                         }
                                     }
@@ -407,8 +412,12 @@ impl WinInputInjector {
                             let _ = reply.send(get_cursor_pos());
                         }
                         InjectorCmd::IsInteractive(reply) => {
-                            let ok = get_cursor_pos().is_some()
-                                || attach_thread_to_active_input_desktop();
+                            let denied = send_denied_until
+                                .map(|until| std::time::Instant::now() < until)
+                                .unwrap_or(false);
+                            let ok = !denied
+                                && (get_cursor_pos().is_some()
+                                    || attach_thread_to_active_input_desktop());
                             let _ = reply.send(ok);
                         }
                     }
