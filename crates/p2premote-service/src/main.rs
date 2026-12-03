@@ -15,7 +15,7 @@ mod win_service {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Security::{
-        DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary,
+        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
         TokenSessionId, TOKEN_ALL_ACCESS,
     };
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
@@ -132,7 +132,7 @@ mod win_service {
                 cur_token,
                 TOKEN_ALL_ACCESS,
                 None,
-                SecurityIdentification,
+                SecurityImpersonation,
                 TokenPrimary,
                 &mut dup_token,
             );

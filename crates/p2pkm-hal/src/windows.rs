@@ -348,22 +348,26 @@ impl WinInputInjector {
             .name("p2premote-win-injector".into())
             .spawn(move || {
                 enable_per_monitor_dpi();
-                let mut last_attach = std::time::Instant::now()
-                    .checked_sub(std::time::Duration::from_secs(10))
-                    .unwrap_or_else(std::time::Instant::now);
                 while let Ok(cmd) = rx.recv() {
-                    // Re-attach to active input desktop when desktop switches (Default <-> Winlogon)
-                    if get_cursor_pos().is_none()
-                        || last_attach.elapsed() >= std::time::Duration::from_millis(500)
-                    {
+                    // Only switch thread desktop when the current desktop is inaccessible (Default <-> Winlogon)
+                    if get_cursor_pos().is_none() {
                         let _ = attach_thread_to_active_input_desktop();
-                        last_attach = std::time::Instant::now();
                     }
                     match cmd {
                         InjectorCmd::SendInputs(inputs) => {
                             if !inputs.is_empty() {
                                 unsafe {
-                                    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                                    let sent =
+                                        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                                    if sent == 0 {
+                                        let err = std::io::Error::last_os_error();
+                                        let _ = attach_thread_to_active_input_desktop();
+                                        let retry =
+                                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                                        if retry == 0 {
+                                            tracing::warn!(%err, "WinInputInjector SendInput returned 0 even after desktop re-attach");
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -389,7 +393,15 @@ impl WinInputInjector {
                                     },
                                 },
                             };
-                            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                            let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                            if sent == 0 {
+                                let _ = attach_thread_to_active_input_desktop();
+                                let retry =
+                                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                                if retry == 0 {
+                                    let _ = SetCursorPos(x, y);
+                                }
+                            }
                         },
                         InjectorCmd::GetCursorPos(reply) => {
                             let _ = reply.send(get_cursor_pos());

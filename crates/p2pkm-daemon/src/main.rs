@@ -73,14 +73,63 @@ fn enumerate_displays() -> Vec<p2pkm_hal::DisplayInfo> {
     p2pkm_hal::macos::enumerate_displays().unwrap_or_default()
 }
 
-#[tokio::main]
-async fn main() {
+struct TeeWriter {
+    file: Option<Arc<std::sync::Mutex<std::fs::File>>>,
+}
+
+impl std::io::Write for TeeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(f) = &self.file {
+            if let Ok(mut g) = f.lock() {
+                let _ = g.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(f) = &self.file {
+            if let Ok(mut g) = f.lock() {
+                let _ = g.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn init_daemon_logging() {
+    let dir = std::env::var("PROGRAMDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("p2premote");
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("daemon.log");
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let _ = std::fs::write(&log_path, b"");
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()
+        .map(|f| Arc::new(std::sync::Mutex::new(f)));
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,mdns_sd=off".into()),
         )
+        .with_ansi(false)
+        .with_writer(move || TeeWriter { file: file.clone() })
         .init();
+}
+
+#[tokio::main]
+async fn main() {
+    init_daemon_logging();
 
     let config_path = AppConfig::default_path();
     let mut cfg = AppConfig::load_from(&config_path);
