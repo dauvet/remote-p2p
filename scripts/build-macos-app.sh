@@ -9,7 +9,7 @@ cargo build --release --manifest-path apps/p2pkm-ui/src-tauri/Cargo.toml
 
 BIN_PATH="apps/p2pkm-ui/src-tauri/target/release/p2premote-ui"
 APP_NAME="P2P Remote.app"
-OUT_DIR="apps/p2pkm-ui/src-tauri/target/release/bundle/macos"
+OUT_DIR="mac"
 APP_DIR="$OUT_DIR/$APP_NAME"
 
 echo "2. Packaging $APP_NAME..."
