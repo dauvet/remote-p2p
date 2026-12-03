@@ -225,6 +225,7 @@
       <div class="form-row">
         <label><span id="lblKeymap">Ánh xạ phím Cross-OS (Key Mapping)</span></label>
         <select id="keymapSelect" onchange="toggleCustomKeymapUI(); scheduleAutoSave();">
+          <option id="optAltCmd" value="AltCmdSwap">Mac Layout — Alt ↔ Command, Win ↔ Option, giữ Ctrl (Mặc định)</option>
           <option id="optSmart" value="SmartErgonomic">Smart Ergonomic (Ctrl ↔ Command giữa Win & Mac)</option>
           <option id="optCustom" value="Custom">Custom (Tùy chỉnh chi tiết từng phím chức năng)</option>
           <option id="optRaw" value="RawHardware">Raw Hardware (Giữ nguyên phím vật lý)</option>
@@ -342,6 +343,7 @@
         portLabel: "Cổng mạng QUIC (Port) — áp dụng khi khởi động lại",
         overshootLabel: "Lực đẩy vượt mép màn hình (Overshoot)",
         keymapLabel: "Ánh xạ phím Cross-OS (Key Mapping)",
+        optAltCmd: "Mac Layout — Alt ↔ Command, Win ↔ Option, giữ Ctrl (Mặc định)",
         optSmart: "Smart Ergonomic (Ctrl ↔ Command giữa Win & Mac)",
         optCustom: "Custom (Tùy chỉnh chi tiết từng phím chức năng)",
         optRaw: "Raw Hardware (Giữ nguyên phím vật lý)",
@@ -401,6 +403,7 @@
         portLabel: "QUIC Network Port — applied on restart",
         overshootLabel: "Edge Crossing Overshoot",
         keymapLabel: "Cross-OS Key Mapping",
+        optAltCmd: "Mac Layout — Alt ↔ Command, Win ↔ Option, keep Ctrl (Default)",
         optSmart: "Smart Ergonomic (Ctrl ↔ Command between Win & Mac)",
         optCustom: "Custom (Fine-grained modifier & key remapping)",
         optRaw: "Raw Hardware (Unmodified keys)",
@@ -521,6 +524,7 @@
       document.getElementById("lblPort").textContent = t.portLabel;
       document.getElementById("lblOvershoot").textContent = t.overshootLabel;
       document.getElementById("lblKeymap").textContent = t.keymapLabel;
+      document.getElementById("optAltCmd").textContent = t.optAltCmd;
       document.getElementById("optSmart").textContent = t.optSmart;
       document.getElementById("optCustom").textContent = t.optCustom;
       document.getElementById("optRaw").textContent = t.optRaw;

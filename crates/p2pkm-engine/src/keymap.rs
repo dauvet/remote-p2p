@@ -3,12 +3,22 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyMapMode {
+    /// Physical Mac-layout bottom row (Default):
+    /// Win -> Mac: Ctrl -> Control, Alt -> Command, Win -> Option.
+    /// Mac -> Win: Control -> Ctrl, Command -> Alt, Option -> Win.
+    AltCmdSwap,
     /// Automatically swaps Ctrl <-> Command between Windows/Linux and macOS.
     SmartErgonomic,
     /// Sends hardware HID usages unmodified.
     RawHardware,
     /// Uses user-defined CustomKeyMap matrix and custom key rules.
     Custom,
+}
+
+impl Default for KeyMapMode {
+    fn default() -> Self {
+        Self::AltCmdSwap
+    }
 }
 
 // USB HID Usage IDs (Page 0x07)
@@ -142,11 +152,35 @@ pub fn map_hid_key_with_custom(
         };
     }
 
-    // SmartErgonomic preset
     if source_os == target_os {
         return hid_usage;
     }
 
+    if mode == KeyMapMode::AltCmdSwap {
+        return match (source_os, target_os) {
+            (OsKind::Windows | OsKind::Linux, OsKind::MacOS) => match hid_usage {
+                HID_L_CTRL => HID_L_CTRL, // Win Ctrl -> Mac Control
+                HID_R_CTRL => HID_R_CTRL,
+                HID_L_ALT => HID_L_GUI,   // Win Alt  -> Mac Command
+                HID_R_ALT => HID_R_GUI,
+                HID_L_GUI => HID_L_ALT,   // Win Key  -> Mac Option
+                HID_R_GUI => HID_R_ALT,
+                other => other,
+            },
+            (OsKind::MacOS, OsKind::Windows | OsKind::Linux) => match hid_usage {
+                HID_L_CTRL => HID_L_CTRL, // Mac Control -> Win Ctrl
+                HID_R_CTRL => HID_R_CTRL,
+                HID_L_GUI => HID_L_ALT,   // Mac Command -> Win Alt
+                HID_R_GUI => HID_R_ALT,
+                HID_L_ALT => HID_L_GUI,   // Mac Option  -> Win Key
+                HID_R_ALT => HID_R_GUI,
+                other => other,
+            },
+            _ => hid_usage,
+        };
+    }
+
+    // SmartErgonomic preset
     match (source_os, target_os) {
         (OsKind::Windows | OsKind::Linux, OsKind::MacOS) => match hid_usage {
             HID_L_CTRL => HID_L_GUI, // Win Ctrl -> Mac Cmd
@@ -169,6 +203,36 @@ pub fn map_hid_key_with_custom(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_cmd_swap_maps_win_mac_symmetrically() {
+        // Windows -> macOS: Ctrl->Ctrl, Alt->Cmd, Win->Opt
+        assert_eq!(
+            map_hid_key(HID_L_CTRL, OsKind::Windows, OsKind::MacOS, KeyMapMode::AltCmdSwap),
+            HID_L_CTRL
+        );
+        assert_eq!(
+            map_hid_key(HID_L_ALT, OsKind::Windows, OsKind::MacOS, KeyMapMode::AltCmdSwap),
+            HID_L_GUI
+        );
+        assert_eq!(
+            map_hid_key(HID_L_GUI, OsKind::Windows, OsKind::MacOS, KeyMapMode::AltCmdSwap),
+            HID_L_ALT
+        );
+        // macOS -> Windows: Ctrl->Ctrl, Cmd->Alt, Opt->Win
+        assert_eq!(
+            map_hid_key(HID_L_CTRL, OsKind::MacOS, OsKind::Windows, KeyMapMode::AltCmdSwap),
+            HID_L_CTRL
+        );
+        assert_eq!(
+            map_hid_key(HID_L_GUI, OsKind::MacOS, OsKind::Windows, KeyMapMode::AltCmdSwap),
+            HID_L_ALT
+        );
+        assert_eq!(
+            map_hid_key(HID_L_ALT, OsKind::MacOS, OsKind::Windows, KeyMapMode::AltCmdSwap),
+            HID_L_GUI
+        );
+    }
 
     #[test]
     fn smart_ergonomic_swaps_ctrl_and_cmd_across_win_mac() {

@@ -63,7 +63,7 @@ impl Default for AppConfig {
             listen_port: DEFAULT_LISTEN_PORT,
             overshoot_px: DEFAULT_OVERSHOOT_PX,
             allow_outgoing: true,
-            keymap_mode: KeyMapMode::SmartErgonomic,
+            keymap_mode: KeyMapMode::AltCmdSwap,
             custom_keymap: CustomKeyMap::default(),
             manual_peers: Vec::new(),
             peer_placements: HashMap::new(),
@@ -136,7 +136,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.listen_port, 51999);
         assert_eq!(cfg.overshoot_px, 100);
-        assert_eq!(cfg.keymap_mode, KeyMapMode::SmartErgonomic);
+        assert_eq!(cfg.keymap_mode, KeyMapMode::AltCmdSwap);
     }
 
     #[test]
