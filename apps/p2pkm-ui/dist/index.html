@@ -983,6 +983,9 @@
       if (invoke) {
         await invoke("exit_app");
       } else {
+        try {
+          await fetch("/api/exit", { method: "POST" });
+        } catch (_) {}
         window.close();
       }
     }

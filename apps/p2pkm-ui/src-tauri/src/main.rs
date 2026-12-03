@@ -645,9 +645,18 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
             std::thread::Builder::new()
                 .name("p2premote-single-instance".into())
                 .spawn(move || {
+                    use std::io::Read;
                     if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:51997") {
-                        for stream in listener.incoming().flatten() {
+                        for mut stream in listener.incoming().flatten() {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+                            let mut buf = [0u8; 16];
+                            let n = stream.read(&mut buf).unwrap_or(0);
                             drop(stream);
+                            if n >= 4 && &buf[..4] == b"EXIT" {
+                                let _ = std::fs::remove_file(pid_file_path());
+                                app_handle.exit(0);
+                                break;
+                            }
                             if let Some(win) = app_handle.get_webview_window("main") {
                                 let _ = win.show();
                                 let _ = win.unminimize();
@@ -967,6 +976,18 @@ fn run_embedded_daemon() {
                             std::thread::spawn(|| {
                                 std::thread::sleep(Duration::from_millis(200));
                                 win_service::uninstall_service();
+                            });
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", "/api/exit") => {
+                            std::thread::spawn(|| {
+                                use std::io::Write;
+                                if let Ok(mut s) = std::net::TcpStream::connect_timeout(
+                                    &"127.0.0.1:51997".parse().unwrap(),
+                                    Duration::from_millis(200),
+                                ) {
+                                    let _ = s.write_all(b"EXIT");
+                                }
                             });
                             ("200 OK", "application/json", r#"{"ok":true}"#.into())
                         }
