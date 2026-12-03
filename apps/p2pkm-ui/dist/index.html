@@ -151,6 +151,21 @@
     </div>
   </header>
 
+  <div id="topPermissionsBar" style="display:none; padding: 14px 24px 0 24px; flex-direction: column; gap: 10px;">
+    <div id="axWarningBanner" style="display:none; background:rgba(239,68,68,0.12); border:1px solid #ef4444; color:#fca5a5; border-radius:10px; padding:12px 16px; font-size:13px; line-height:1.45; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+      <div id="axWarningText" style="flex:1; min-width:240px;"></div>
+      <button id="axGrantBtn" type="button" onclick="requestAccessibility()" style="background:#ef4444; color:#fff; padding:7px 14px; font-size:12px; white-space:nowrap;">🔓 Xin quyền & Mở cài đặt Accessibility</button>
+    </div>
+
+    <div id="winServiceBox" style="display:none; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.35); color:var(--text); border-radius:10px; padding:12px 16px; font-size:13px; line-height:1.45; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+      <div id="winServiceStatus" style="flex:1; min-width:240px;"></div>
+      <div class="row-inline" style="gap:8px; justify-content:flex-end; flex-wrap:wrap;">
+        <button id="installSvcBtn" type="button" onclick="installService()" style="background:#0284c7; color:#fff; padding:7px 14px; font-size:12px; white-space:nowrap;">🛡️ Cài & Chạy Windows Service</button>
+        <button id="uninstallSvcBtn" type="button" onclick="uninstallService()" style="display:none; background:transparent; border:1px solid #ef4444; color:#fca5a5; padding:7px 14px; font-size:12px; white-space:nowrap;">Gỡ Service</button>
+      </div>
+    </div>
+  </div>
+
   <main class="layout">
     <!-- Left: Visual Position Editor -->
     <section class="section">
@@ -296,19 +311,6 @@
         </label>
       </div>
 
-      <div id="axWarningBanner" style="display:none; background:rgba(239,68,68,0.12); border:1px solid #ef4444; color:#fca5a5; border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.45; flex-direction:column; gap:8px;">
-        <div id="axWarningText"></div>
-        <button id="axGrantBtn" type="button" onclick="requestAccessibility()" style="align-self:flex-start; background:#ef4444; color:#fff; padding:6px 12px; font-size:12px;">🔓 Xin quyền & Mở cài đặt Accessibility</button>
-      </div>
-
-      <div id="winServiceBox" style="display:none; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.35); color:var(--text); border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.45; flex-direction:column; gap:8px;">
-        <div id="winServiceStatus"></div>
-        <div class="row-inline" style="gap:8px; justify-content:flex-start; flex-wrap:wrap;">
-          <button id="installSvcBtn" type="button" onclick="installService()" style="background:#0284c7; color:#fff; padding:6px 12px; font-size:12px;">🛡️ Cài & Chạy Windows Service</button>
-          <button id="uninstallSvcBtn" type="button" onclick="uninstallService()" style="display:none; background:transparent; border:1px solid #ef4444; color:#fca5a5; padding:6px 12px; font-size:12px;">Gỡ Service</button>
-        </div>
-      </div>
-
       <button id="saveBtn" onclick="saveConfig(false)">Lưu & Áp dụng ngay</button>
       <div id="toast" class="toast"></div>
 
@@ -443,11 +445,21 @@
     let lastPeersKey = "";
     let currentServiceStatus = "unsupported";
 
+    function updateTopPermissionsBar() {
+      const bar = document.getElementById("topPermissionsBar");
+      const ax = document.getElementById("axWarningBanner");
+      const svc = document.getElementById("winServiceBox");
+      if (!bar) return;
+      const anyVisible = (ax && ax.style.display !== "none") || (svc && svc.style.display !== "none");
+      bar.style.display = anyVisible ? "flex" : "none";
+    }
+
     function updateWinServiceUi() {
       const box = document.getElementById("winServiceBox");
       if (!box) return;
       if (!currentServiceStatus || currentServiceStatus === "unsupported") {
         box.style.display = "none";
+        updateTopPermissionsBar();
         return;
       }
       const t = I18N[currentLang] || I18N.vi;
@@ -477,6 +489,7 @@
         installBtn.style.display = "inline-block";
         uninstallBtn.style.display = "none";
       }
+      updateTopPermissionsBar();
     }
 
     function updatePauseUi() {
@@ -701,6 +714,7 @@
           currentServiceStatus = data.service_status;
           updateWinServiceUi();
         }
+        updateTopPermissionsBar();
         if (!keymapLoadedOnce && data.config.custom_keymap) {
           document.getElementById("keymapSelect").value = data.config.keymap_mode;
           const ck = data.config.custom_keymap;
