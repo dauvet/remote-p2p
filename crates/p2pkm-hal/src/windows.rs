@@ -77,25 +77,42 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
 }
 
 /// Attaches the current thread (must have no windows/hooks) to the active Windows input desktop.
-/// When running with `SYSTEM` privileges (via `p2premote-service`), this transparently switches the
-/// thread onto `Winlogon` (Lock Screen / Login Screen / UAC) so `SendInput` and `GetCursorPos` work!
-pub fn attach_thread_to_active_input_desktop() -> bool {
+/// When running with `SYSTEM` privileges (via `p2premote-service`), this switches the thread onto
+/// `Winlogon` (Windows 11 Lock Screen / LogonUI password box / UAC) so `SendInput` works.
+pub fn attach_thread_to_active_input_desktop() -> Result<(), String> {
     unsafe {
-        // Try standard interactive desktop access first, then read-only fallback
-        let access_modes = [0x008B_u32, 0x01FF_u32, 0x0001_u32];
+        // MAXIMUM_ALLOWED (0x0200_0000), then GENERIC_ALL (0x1000_0000), then DESKTOP_ALL (0x01FF)
+        let access_modes = [0x0200_0000_u32, 0x1000_0000_u32, 0x01FF_u32];
+        let mut last_err = String::new();
         for access in access_modes {
-            if let Ok(hdesk) =
-                OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(access))
-            {
-                let _ = SetThreadDesktop(hdesk);
-                let _ = CloseDesktop(hdesk);
-                if get_cursor_pos().is_some() {
-                    return true;
+            match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(access)) {
+                Ok(hdesk) => {
+                    let res = SetThreadDesktop(hdesk);
+                    let _ = CloseDesktop(hdesk);
+                    match res {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = format!("SetThreadDesktop(0x{access:x}) failed: {e}"),
+                    }
                 }
+                Err(e) => last_err = format!("OpenInputDesktop(0x{access:x}) failed: {e}"),
             }
         }
-        get_cursor_pos().is_some()
+        Err(last_err)
     }
+}
+
+/// Runs `SendInput` on a brand-new OS thread attached to the active input desktop (used when the
+/// persistent injector thread gets `ERROR_BUSY` on `SetThreadDesktop` during Default <-> Winlogon switch).
+fn send_inputs_on_fresh_desktop_thread(inputs: Vec<INPUT>) -> bool {
+    std::thread::spawn(move || {
+        if let Err(e) = attach_thread_to_active_input_desktop() {
+            tracing::warn!(%e, "Fresh desktop thread failed to attach to input desktop");
+            return false;
+        }
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) > 0 }
+    })
+    .join()
+    .unwrap_or(false)
 }
 
 /// Returns `true` if the active Windows input desktop is accessible to this process.
@@ -347,10 +364,10 @@ impl WinInputInjector {
         std::thread::Builder::new()
             .name("p2premote-win-injector".into())
             .spawn(move || {
-                enable_per_monitor_dpi();
+                // Do NOT call SetProcessDpiAwarenessContext/USER32 init here so SetThreadDesktop
+                // can freely switch between Default and Winlogon desktops.
                 let mut send_denied_until: Option<std::time::Instant> = None;
                 while let Ok(cmd) = rx.recv() {
-                    // Only switch thread desktop when the current desktop is inaccessible (Default <-> Winlogon)
                     if get_cursor_pos().is_none() {
                         let _ = attach_thread_to_active_input_desktop();
                     }
@@ -362,15 +379,21 @@ impl WinInputInjector {
                                         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
                                     if sent == 0 {
                                         let err = std::io::Error::last_os_error();
-                                        let _ = attach_thread_to_active_input_desktop();
-                                        let retry =
-                                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                                        let reattached = attach_thread_to_active_input_desktop();
+                                        let retry = if reattached.is_ok() {
+                                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32)
+                                        } else {
+                                            0
+                                        };
                                         if retry == 0 {
-                                            send_denied_until = Some(
-                                                std::time::Instant::now()
-                                                    + std::time::Duration::from_secs(1),
-                                            );
-                                            tracing::warn!(%err, "WinInputInjector SendInput returned 0 even after desktop re-attach");
+                                            // Fallback: run on a brand-new thread with zero USER32 state
+                                            if !send_inputs_on_fresh_desktop_thread(inputs) {
+                                                send_denied_until = Some(
+                                                    std::time::Instant::now()
+                                                        + std::time::Duration::from_secs(1),
+                                                );
+                                                tracing::warn!(%err, ?reattached, "WinInputInjector SendInput returned 0 even on fresh desktop thread");
+                                            }
                                         }
                                     }
                                 }
@@ -403,7 +426,7 @@ impl WinInputInjector {
                                 let _ = attach_thread_to_active_input_desktop();
                                 let retry =
                                     SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-                                if retry == 0 {
+                                if retry == 0 && !send_inputs_on_fresh_desktop_thread(vec![input]) {
                                     let _ = SetCursorPos(x, y);
                                 }
                             }
@@ -417,7 +440,7 @@ impl WinInputInjector {
                                 .unwrap_or(false);
                             let ok = !denied
                                 && (get_cursor_pos().is_some()
-                                    || attach_thread_to_active_input_desktop());
+                                    || attach_thread_to_active_input_desktop().is_ok());
                             let _ = reply.send(ok);
                         }
                     }
