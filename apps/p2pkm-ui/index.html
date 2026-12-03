@@ -301,6 +301,14 @@
         <button id="axGrantBtn" type="button" onclick="requestAccessibility()" style="align-self:flex-start; background:#ef4444; color:#fff; padding:6px 12px; font-size:12px;">🔓 Xin quyền & Mở cài đặt Accessibility</button>
       </div>
 
+      <div id="winServiceBox" style="display:none; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.35); color:var(--text); border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.45; flex-direction:column; gap:8px;">
+        <div id="winServiceStatus"></div>
+        <div class="row-inline" style="gap:8px; justify-content:flex-start; flex-wrap:wrap;">
+          <button id="installSvcBtn" type="button" onclick="installService()" style="background:#0284c7; color:#fff; padding:6px 12px; font-size:12px;">🛡️ Cài & Chạy Windows Service</button>
+          <button id="uninstallSvcBtn" type="button" onclick="uninstallService()" style="display:none; background:transparent; border:1px solid #ef4444; color:#fca5a5; padding:6px 12px; font-size:12px;">Gỡ Service</button>
+        </div>
+      </div>
+
       <button id="saveBtn" onclick="saveConfig(false)">Lưu & Áp dụng ngay</button>
       <div id="toast" class="toast"></div>
 
@@ -359,6 +367,14 @@
         axWarning: "⚠️ Thiếu quyền Accessibility (Trợ năng): Đã khóa chiều điều khiển đi từ máy này để tránh lỗi điều khiển song song 2 máy. Hãy cấp quyền cho app trong System Settings → Privacy & Security → Accessibility rồi mở lại app.",
         axGrantBtn: "🔓 Xin quyền & Mở cài đặt Accessibility",
         toastAxOpened: "Đã mở trang Privacy & Security → Accessibility. Hãy bật quyền cho P2P Remote!",
+        svcRunning: "✅ Windows Service đang chạy nền (Hỗ trợ điều khiển màn hình Lock Screen / UAC & tự khởi động cùng Windows).",
+        svcStopped: "⚠️ Windows Service đã cài nhưng đang dừng. Bấm nút bên dưới để khởi động lại Service.",
+        svcNotInstalled: "🛡️ Windows Service chưa được cài. Cài Service (1 click, cần UAC 1 lần) để điều khiển được cả màn hình Lock Screen / đăng nhập Windows.",
+        installSvcBtn: "🛡️ Cài & Chạy Windows Service",
+        startSvcBtn: "▶️ Khởi động Windows Service",
+        uninstallSvcBtn: "Gỡ Service",
+        toastInstallSvc: "Đang mở UAC để cài đặt & khởi động Windows Service...",
+        toastUninstallSvc: "Đang mở UAC để gỡ bỏ Windows Service...",
         tips: (px) => `<strong>Mẹo sử dụng:</strong><br/>• Đẩy chuột vượt mép màn hình <strong>${px}px</strong> để chuyển sang máy kế bên.<br/>• Kéo ngược lại vượt mép âm <strong>${px}px</strong> để tự động quay về.<br/>• Phím thoát khẩn cấp: <code>Ctrl+Alt+Shift+Esc</code> (Win) hoặc <code>Cmd+Opt+Ctrl+Esc</code> (Mac).`
       },
       en: {
@@ -410,6 +426,14 @@
         axWarning: "⚠️ Missing Accessibility Permission: Outgoing control from this machine is locked to prevent dual-cursor mirroring. Grant Accessibility permission in System Settings → Privacy & Security → Accessibility and relaunch.",
         axGrantBtn: "🔓 Request & Open Accessibility Settings",
         toastAxOpened: "Opened Privacy & Security → Accessibility. Please enable P2P Remote!",
+        svcRunning: "✅ Windows Service is running (Lock Screen / UAC control & auto-start enabled).",
+        svcStopped: "⚠️ Windows Service is installed but stopped. Click below to start it.",
+        svcNotInstalled: "🛡️ Windows Service is not installed. Install it (1-click, one-time UAC) to control Windows Lock Screen / UAC prompts.",
+        installSvcBtn: "🛡️ Install & Start Windows Service",
+        startSvcBtn: "▶️ Start Windows Service",
+        uninstallSvcBtn: "Uninstall Service",
+        toastInstallSvc: "Requesting UAC to install & start Windows Service...",
+        toastUninstallSvc: "Requesting UAC to uninstall Windows Service...",
         tips: (px) => `<strong>Quick Tips:</strong><br/>• Push cursor <strong>${px}px</strong> past the screen edge to switch to the adjacent machine.<br/>• Push back <strong>${px}px</strong> past the edge to return.<br/>• Emergency Panic Hotkey: <code>Ctrl+Alt+Shift+Esc</code> (Win) or <code>Cmd+Opt+Ctrl+Esc</code> (Mac).`
       }
     };
@@ -417,6 +441,43 @@
     let currentLang = "vi";
     let isPaused = false;
     let lastPeersKey = "";
+    let currentServiceStatus = "unsupported";
+
+    function updateWinServiceUi() {
+      const box = document.getElementById("winServiceBox");
+      if (!box) return;
+      if (!currentServiceStatus || currentServiceStatus === "unsupported") {
+        box.style.display = "none";
+        return;
+      }
+      const t = I18N[currentLang] || I18N.vi;
+      const statusEl = document.getElementById("winServiceStatus");
+      const installBtn = document.getElementById("installSvcBtn");
+      const uninstallBtn = document.getElementById("uninstallSvcBtn");
+      box.style.display = "flex";
+      uninstallBtn.textContent = t.uninstallSvcBtn;
+      if (currentServiceStatus === "running") {
+        box.style.background = "rgba(34,197,94,0.08)";
+        box.style.borderColor = "rgba(34,197,94,0.35)";
+        statusEl.textContent = t.svcRunning;
+        installBtn.style.display = "none";
+        uninstallBtn.style.display = "inline-block";
+      } else if (currentServiceStatus === "stopped") {
+        box.style.background = "rgba(245,158,11,0.1)";
+        box.style.borderColor = "rgba(245,158,11,0.45)";
+        statusEl.textContent = t.svcStopped;
+        installBtn.textContent = t.startSvcBtn;
+        installBtn.style.display = "inline-block";
+        uninstallBtn.style.display = "inline-block";
+      } else {
+        box.style.background = "rgba(56,189,248,0.08)";
+        box.style.borderColor = "rgba(56,189,248,0.35)";
+        statusEl.textContent = t.svcNotInstalled;
+        installBtn.textContent = t.installSvcBtn;
+        installBtn.style.display = "inline-block";
+        uninstallBtn.style.display = "none";
+      }
+    }
 
     function updatePauseUi() {
       const t = I18N[currentLang] || I18N.vi;
@@ -456,6 +517,7 @@
       document.getElementById("lblAllowOutgoing").textContent = t.allowOutgoingLabel;
       document.getElementById("axWarningText").textContent = t.axWarning;
       document.getElementById("axGrantBtn").textContent = t.axGrantBtn;
+      updateWinServiceUi();
       document.getElementById("saveBtn").textContent = t.saveBtn;
       const px = document.getElementById("overshootInput").value || 100;
       document.getElementById("tipsBox").innerHTML = t.tips(px);
@@ -635,6 +697,10 @@
         }
         const axBanner = document.getElementById("axWarningBanner");
         axBanner.style.display = data.accessibility_ok === false ? "flex" : "none";
+        if (typeof data.service_status === "string") {
+          currentServiceStatus = data.service_status;
+          updateWinServiceUi();
+        }
         if (!keymapLoadedOnce && data.config.custom_keymap) {
           document.getElementById("keymapSelect").value = data.config.keymap_mode;
           const ck = data.config.custom_keymap;
@@ -846,6 +912,35 @@
       }
       showToast(t.toastAxOpened);
       setTimeout(fetchState, 1000);
+    }
+
+    async function installService() {
+      const t = I18N[currentLang] || I18N.vi;
+      const invoke = getInvoke();
+      showToast(t.toastInstallSvc);
+      try {
+        if (invoke) {
+          await invoke("install_service");
+        }
+      } catch (e) {
+        showToast(`Err: ${e}`);
+      }
+    }
+
+    async function uninstallService() {
+      const t = I18N[currentLang] || I18N.vi;
+      const invoke = getInvoke();
+      showToast(t.toastUninstallSvc);
+      try {
+        if (invoke) {
+          await invoke("uninstall_service");
+        } else {
+          await fetch("/api/service/uninstall", { method: "POST" });
+        }
+        setTimeout(fetchState, 2500);
+      } catch (e) {
+        showToast(`Err: ${e}`);
+      }
     }
 
     async function refreshPeers() {

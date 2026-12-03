@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "windows")]
+mod win_service;
+
 use p2pkm_engine::{
     AppConfig, CustomKeyMap, KeyMapMode, Language, PeerDisplayNode, PeerPlacement, VirtualDesktop,
 };
@@ -7,7 +10,7 @@ use p2pkm_hal::{ClipboardContent, ClipboardProvider, HookControl, InputInjector,
 use p2pkm_net::{FocusState, MdnsDiscovery, MeshNode};
 use p2pkm_proto::{OsKind, PeerId, ScreenEdge};
 use rtrb::RingBuffer;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -128,8 +131,20 @@ struct UiStateResponse {
     focus_state: String,
     paused: bool,
     accessibility_ok: bool,
+    service_status: &'static str,
     config: AppConfig,
     peers: Vec<UiPeer>,
+}
+
+fn current_service_status() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        win_service::query_service_status()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "unsupported"
+    }
 }
 
 fn compute_local_display_snapshot(
@@ -293,6 +308,7 @@ async fn get_state(state: tauri::State<'_, AppState>) -> Result<UiStateResponse,
         focus_state: fstate,
         paused: state.node.is_paused(),
         accessibility_ok: can_suppress_outgoing(),
+        service_status: current_service_status(),
         config: cfg,
         peers,
     })
@@ -402,6 +418,46 @@ fn request_accessibility() -> Result<bool, String> {
     #[cfg(not(target_os = "macos"))]
     {
         Ok(true)
+    }
+}
+
+#[tauri::command]
+async fn install_service(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_service::launch_elevated_self("--install-service")?;
+        // Release port 51999 & relaunch UI in 2.5s so it attaches to the newly started Service
+        unpark_cursor();
+        state.node.revoke_focus(1).await;
+        let _ = std::fs::remove_file(pid_file_path());
+        if let Ok(exe) = std::env::current_exe() {
+            let cmd = format!(
+                "Start-Sleep -Milliseconds 2500; Start-Process '{}'",
+                exe.display()
+            );
+            let _ = std::process::Command::new("powershell")
+                .args(["-WindowStyle", "Hidden", "-Command", &cmd])
+                .spawn();
+        }
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state);
+        Err("Windows Service is only available on Windows".into())
+    }
+}
+
+#[tauri::command]
+fn uninstall_service() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_service::launch_elevated_self("--uninstall-service")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Windows Service is only available on Windows".into())
     }
 }
 
@@ -639,7 +695,487 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
         .expect("error while running tauri service-client UI");
 }
 
+#[cfg(target_os = "windows")]
+fn run_embedded_daemon() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Deserialize)]
+    struct ConfigUpdateReq {
+        listen_port: u16,
+        overshoot_px: i32,
+        keymap_mode: KeyMapMode,
+        custom_keymap: Option<CustomKeyMap>,
+        allow_outgoing: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    struct PlacementReq {
+        hostname: String,
+        placement: PeerPlacement,
+    }
+    #[derive(Deserialize)]
+    struct AddPeerReq {
+        addr: String,
+    }
+    #[derive(Deserialize)]
+    struct LanguageReq {
+        language: Language,
+    }
+
+    const EMBEDDED_HTML: &str = include_str!("../../dist/index.html");
+
+    let prog_data = std::env::var("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
+        .join("p2premote");
+    let _ = std::fs::create_dir_all(&prog_data);
+    let log_anchor = prog_data.join("config.json");
+    let _ = init_logging(&log_anchor);
+    info!("Starting P2P Remote embedded --daemon (SYSTEM + TokenUIAccess)");
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let config_path = prog_data.join("config.json");
+    let cfg = AppConfig::load_from(&config_path);
+    let peer_id: PeerId = *Uuid::new_v4().as_bytes();
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "p2premote-node".into());
+
+    let (local_node_init, local_rects_init, mut min_x, mut min_y, mut center_x, mut center_y) =
+        compute_local_display_snapshot(peer_id, &hostname);
+    let desktop = Arc::new(RwLock::new(VirtualDesktop::new(vec![local_node_init.clone()])));
+    let local_node = Arc::new(RwLock::new(local_node_init.clone()));
+    let local_rects = Arc::new(RwLock::new(local_rects_init.clone()));
+    let hook_ctrl = HookControl::new();
+    let injector = create_injector();
+    let clipboard = create_clipboard();
+    let overshoot_limit = Arc::new(AtomicI32::new(cfg.overshoot_px));
+    let allow_outgoing = Arc::new(AtomicBool::new(cfg.allow_outgoing));
+    let config_state = Arc::new(RwLock::new(cfg.clone()));
+
+    let bind_addr: SocketAddr = format!("0.0.0.0:{}", cfg.listen_port).parse().unwrap();
+    let node = match rt.block_on(MeshNode::bind_with_options(
+        bind_addr,
+        peer_id,
+        platform_os(),
+        hostname.clone(),
+        local_node_init.clone(),
+        cfg.keymap_mode,
+        hook_ctrl.clone(),
+        injector.clone(),
+        clipboard.clone(),
+    )) {
+        Ok(n) => n,
+        Err(e) => {
+            error!(?e, "Port busy, falling back to ephemeral port");
+            let fallback: SocketAddr = "0.0.0.0:0".parse().unwrap();
+            rt.block_on(MeshNode::bind_with_options(
+                fallback,
+                peer_id,
+                platform_os(),
+                hostname.clone(),
+                local_node_init.clone(),
+                cfg.keymap_mode,
+                hook_ctrl.clone(),
+                injector,
+                clipboard,
+            ))
+            .expect("Failed to bind QUIC MeshNode")
+        }
+    };
+    node.set_return_overshoot_px(cfg.overshoot_px);
+    rt.block_on(node.set_key_map(cfg.keymap_mode, cfg.custom_keymap.clone()));
+    rt.block_on(node.update_local_display(local_node_init, local_rects_init));
+
+    let port = node.local_addr().port();
+
+    rt.block_on(async move {
+        // 1. Embedded HTTP Control Center API on 127.0.0.1:51998
+        let http_node = Arc::clone(&node);
+        let http_desktop = Arc::clone(&desktop);
+        let http_local = Arc::clone(&local_node);
+        let http_rects = Arc::clone(&local_rects);
+        let http_cfg = Arc::clone(&config_state);
+        let http_cfg_path = config_path.clone();
+        let http_overshoot = Arc::clone(&overshoot_limit);
+        let http_allow_out = Arc::clone(&allow_outgoing);
+
+        tokio::spawn(async move {
+            let Ok(listener) = TcpListener::bind("127.0.0.1:51998").await else {
+                error!("Failed to bind daemon HTTP API on 127.0.0.1:51998");
+                return;
+            };
+            info!("Embedded daemon HTTP API listening on http://127.0.0.1:51998");
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let n = Arc::clone(&http_node);
+                let d = Arc::clone(&http_desktop);
+                let l = Arc::clone(&http_local);
+                let r = Arc::clone(&http_rects);
+                let c = Arc::clone(&http_cfg);
+                let cp = http_cfg_path.clone();
+                let ov = Arc::clone(&http_overshoot);
+                let ao = Arc::clone(&http_allow_out);
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(sz) = stream.read(&mut buf).await else { return };
+                    if sz == 0 { return; }
+                    let req = String::from_utf8_lossy(&buf[..sz]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+
+                    let (status, ctype, resp_body) = match (method, path) {
+                        ("GET", "/") | ("GET", "/index.html") => {
+                            ("200 OK", "text/html; charset=utf-8", EMBEDDED_HTML.to_string())
+                        }
+                        ("GET", "/api/state") => {
+                            let cfg_r = c.read().await.clone();
+                            let loc_r = l.read().await.clone();
+                            let rects_r = r.read().await.clone();
+                            {
+                                let mut vd = d.write().await;
+                                sync_desktop_from_peers(&cfg_r, &loc_r, &n, &mut vd).await;
+                            }
+                            let peers = n
+                                .peer_display_summaries()
+                                .await
+                                .into_iter()
+                                .map(|(_, hostname, os, addr, lw, lh, pw, ph, displays)| UiPeer {
+                                    hostname,
+                                    os: os_label(os),
+                                    addr: addr.to_string(),
+                                    logical_w: lw,
+                                    logical_h: lh,
+                                    physical_w: pw,
+                                    physical_h: ph,
+                                    display_count: displays.len().max(1),
+                                    displays,
+                                })
+                                .collect();
+                            let fstate = match n.focus_state().await {
+                                FocusState::Local => "Local".to_string(),
+                                FocusState::Controlling { .. } => "Controlling Remote".to_string(),
+                                FocusState::Controlled { .. } => "Controlled by Peer".to_string(),
+                            };
+                            let resp = UiStateResponse {
+                                hostname: n.hostname.clone(),
+                                os: os_label(n.os),
+                                actual_port: n.local_addr().port(),
+                                local_resolution: format!("{}x{}", loc_r.physical_w, loc_r.physical_h),
+                                local_display_count: rects_r.len().max(1),
+                                local_displays: rects_r,
+                                focus_state: fstate,
+                                paused: n.is_paused(),
+                                accessibility_ok: true,
+                                service_status: "running",
+                                config: cfg_r,
+                                peers,
+                            };
+                            (
+                                "200 OK",
+                                "application/json",
+                                serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
+                            )
+                        }
+                        ("POST", "/api/config") => {
+                            if let Ok(upd) = serde_json::from_str::<ConfigUpdateReq>(body) {
+                                let mut cfg_w = c.write().await;
+                                cfg_w.listen_port = upd.listen_port;
+                                cfg_w.overshoot_px = upd.overshoot_px.clamp(10, 300);
+                                cfg_w.keymap_mode = upd.keymap_mode;
+                                if let Some(ck) = upd.custom_keymap {
+                                    cfg_w.custom_keymap = ck;
+                                }
+                                if let Some(a) = upd.allow_outgoing {
+                                    cfg_w.allow_outgoing = a;
+                                    ao.store(a, Ordering::Relaxed);
+                                }
+                                ov.store(cfg_w.overshoot_px, Ordering::Relaxed);
+                                n.set_return_overshoot_px(cfg_w.overshoot_px);
+                                n.set_key_map(cfg_w.keymap_mode, cfg_w.custom_keymap.clone()).await;
+                                let _ = cfg_w.save_to(&cp);
+                            }
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", "/api/placement") => {
+                            if let Ok(req) = serde_json::from_str::<PlacementReq>(body) {
+                                let mut cfg_w = c.write().await;
+                                cfg_w.peer_placements.insert(req.hostname, req.placement);
+                                let _ = cfg_w.save_to(&cp);
+                                let loc_r = l.read().await.clone();
+                                let mut vd = d.write().await;
+                                sync_desktop_from_peers(&cfg_w, &loc_r, &n, &mut vd).await;
+                            }
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", "/api/peers/add") => {
+                            if let Ok(req) = serde_json::from_str::<AddPeerReq>(body) {
+                                if let Ok(sock) = req.addr.parse::<SocketAddr>() {
+                                    n.register_manual_addr(sock).await;
+                                    let mut cfg_w = c.write().await;
+                                    if !cfg_w.manual_peers.contains(&req.addr) {
+                                        cfg_w.manual_peers.push(req.addr);
+                                        let _ = cfg_w.save_to(&cp);
+                                    }
+                                    let nc = Arc::clone(&n);
+                                    tokio::spawn(async move {
+                                        let _ = nc.connect_peer(sock).await;
+                                    });
+                                }
+                            }
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", "/api/peers/refresh") => {
+                            n.refresh_peers().await;
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", "/api/panic") => {
+                            unpark_cursor();
+                            n.revoke_focus(1).await;
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", "/api/pause") => {
+                            let next = !n.is_paused();
+                            n.set_paused(next);
+                            if next {
+                                unpark_cursor();
+                                n.revoke_focus(1).await;
+                            }
+                            ("200 OK", "application/json", format!(r#"{{"paused":{next}}}"#))
+                        }
+                        ("POST", "/api/language") => {
+                            if let Ok(req) = serde_json::from_str::<LanguageReq>(body) {
+                                let mut cfg_w = c.write().await;
+                                cfg_w.language = req.language;
+                                let _ = cfg_w.save_to(&cp);
+                            }
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", "/api/service/uninstall") => {
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(200));
+                                win_service::uninstall_service();
+                            });
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        _ => ("404 Not Found", "text/plain", "Not Found".into()),
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(resp_body.as_bytes()).await;
+                });
+            }
+        });
+
+        // 2. mDNS + Manual peers
+        let (_mdns, mut rx_peers) =
+            MdnsDiscovery::start(peer_id, &hostname, platform_os(), port)
+                .expect("Failed to start mDNS discovery");
+        for raw in &cfg.manual_peers {
+            if let Ok(addr) = raw.parse::<SocketAddr>() {
+                node.register_manual_addr(addr).await;
+                let nm = Arc::clone(&node);
+                let dm = Arc::clone(&desktop);
+                let cm = Arc::clone(&config_state);
+                let lm = Arc::clone(&local_node);
+                tokio::spawn(async move {
+                    if nm.connect_peer(addr).await.is_ok() {
+                        let cr = cm.read().await;
+                        let lr = lm.read().await.clone();
+                        let mut vd = dm.write().await;
+                        sync_desktop_from_peers(&cr, &lr, &nm, &mut vd).await;
+                    }
+                });
+            }
+        }
+        let nc = Arc::clone(&node);
+        let dc = Arc::clone(&desktop);
+        let cc = Arc::clone(&config_state);
+        let lc = Arc::clone(&local_node);
+        tokio::spawn(async move {
+            while let Some(peer) = rx_peers.recv().await {
+                nc.register_peer_addr(peer.peer_id, peer.addr).await;
+                if nc.connect_peer(peer.addr).await.is_err() {
+                    continue;
+                }
+                let cr = cc.read().await;
+                let lr = lc.read().await.clone();
+                let mut vd = dc.write().await;
+                sync_desktop_from_peers(&cr, &lr, &nc, &mut vd).await;
+            }
+        });
+
+        // 3. Clipboard listener
+        let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardContent>(32);
+        std::thread::Builder::new()
+            .name("p2premote-clipboard".into())
+            .spawn(move || {
+                let _ = p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
+                    let _ = clip_tx.blocking_send(item);
+                });
+            })
+            .ok();
+        let node_clip = Arc::clone(&node);
+        tokio::spawn(async move {
+            while let Some(item) = clip_rx.recv().await {
+                match item {
+                    ClipboardContent::Text(txt) => node_clip.broadcast_clipboard_text(&txt).await,
+                    ClipboardContent::Files(paths) => node_clip.broadcast_copied_paths(&paths).await,
+                }
+            }
+        });
+
+        // 4. OS hook loop
+        let (prod, mut cons) = RingBuffer::<RawInputEvent>::new(4096);
+        let h_thread = Arc::clone(&hook_ctrl);
+        std::thread::Builder::new()
+            .name("p2premote-os-hook".into())
+            .spawn(move || {
+                if let Err(e) = p2pkm_hal::windows::run_hook_loop(h_thread, prod) {
+                    error!(?e, "Win32 hook loop failed");
+                }
+            })
+            .expect("Failed to spawn OS hook thread");
+
+        let mut was_suppressed = false;
+        let mut last_focus_req = std::time::Instant::now() - Duration::from_secs(1);
+        let mut last_display_poll = std::time::Instant::now();
+        let mut last_desync_check = std::time::Instant::now();
+        let mut outgoing_overshoot: i32 = 0;
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            if last_desync_check.elapsed() >= Duration::from_millis(250) {
+                last_desync_check = std::time::Instant::now();
+                if hook_ctrl.is_suppressed()
+                    && !matches!(node.focus_state().await, FocusState::Controlling { .. })
+                {
+                    hook_ctrl.set_suppressed(false);
+                    unpark_cursor();
+                }
+            }
+            if last_display_poll.elapsed() >= Duration::from_secs(1) {
+                last_display_poll = std::time::Instant::now();
+                let (fresh_node, fresh_rects, new_min_x, new_min_y, new_cx, new_cy) =
+                    compute_local_display_snapshot(peer_id, &hostname);
+                min_x = new_min_x;
+                min_y = new_min_y;
+                center_x = new_cx;
+                center_y = new_cy;
+                let changed = {
+                    let cur = local_node.read().await;
+                    let cur_r = local_rects.read().await;
+                    *cur != fresh_node || *cur_r != fresh_rects
+                };
+                if changed {
+                    *local_node.write().await = fresh_node.clone();
+                    *local_rects.write().await = fresh_rects.clone();
+                    node.update_local_display(fresh_node.clone(), fresh_rects)
+                        .await;
+                }
+                let cr = config_state.read().await;
+                let mut vd = desktop.write().await;
+                sync_desktop_from_peers(&cr, &fresh_node, &node, &mut vd).await;
+            }
+
+            let is_suppressed = hook_ctrl.is_suppressed();
+            if is_suppressed && !was_suppressed {
+                outgoing_overshoot = 0;
+                park_cursor(center_x, center_y);
+            } else if !is_suppressed && was_suppressed {
+                outgoing_overshoot = 0;
+                unpark_cursor();
+            }
+            was_suppressed = is_suppressed;
+
+            while let Ok(ev) = cons.pop() {
+                match ev {
+                    RawInputEvent::PanicHotkey => {
+                        outgoing_overshoot = 0;
+                        unpark_cursor();
+                        node.revoke_focus(1).await;
+                    }
+                    RawInputEvent::MouseButton { pressed: true, .. } if !is_suppressed => {
+                        node.preempt_if_controlled().await;
+                    }
+                    RawInputEvent::Key { pressed: true, .. } if !is_suppressed => {
+                        node.preempt_if_controlled().await;
+                    }
+                    RawInputEvent::MouseMove { dx, dy, abs_x, abs_y } if !is_suppressed => {
+                        if dx.abs() + dy.abs() >= 20 {
+                            node.preempt_if_controlled().await;
+                        }
+                        if !node.is_paused()
+                            && allow_outgoing.load(Ordering::Relaxed)
+                            && last_focus_req.elapsed() >= Duration::from_millis(200)
+                        {
+                            let crossing = desktop.read().await.detect_edge_crossing(
+                                peer_id,
+                                abs_x - min_x,
+                                abs_y - min_y,
+                                2.0,
+                            );
+                            if let Some(c) = crossing {
+                                let push = match c.entry_edge {
+                                    ScreenEdge::Left => dx.max(0),
+                                    ScreenEdge::Right => (-dx).max(0),
+                                    ScreenEdge::Top => dy.max(0),
+                                    ScreenEdge::Bottom => (-dy).max(0),
+                                };
+                                outgoing_overshoot += push.max(8);
+                                if outgoing_overshoot >= overshoot_limit.load(Ordering::Relaxed) {
+                                    outgoing_overshoot = 0;
+                                    last_focus_req = std::time::Instant::now();
+                                    let _ = node
+                                        .request_focus(c.target_peer, c.entry_edge, c.edge_ratio)
+                                        .await;
+                                }
+                            } else {
+                                outgoing_overshoot = 0;
+                            }
+                        }
+                    }
+                    other => {
+                        node.send_input_event(other).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--service") {
+            win_service::run_scm_service();
+            return;
+        }
+        if args.iter().any(|a| a == "--install-service") {
+            let _ = win_service::install_and_start_service();
+            return;
+        }
+        if args.iter().any(|a| a == "--uninstall-service") {
+            win_service::uninstall_service();
+            return;
+        }
+        if args.iter().any(|a| a == "--daemon") {
+            run_embedded_daemon();
+            return;
+        }
+    }
+
     if !ensure_single_instance() {
         return;
     }
@@ -1030,6 +1566,8 @@ fn main() {
             trigger_panic,
             toggle_pause,
             request_accessibility,
+            install_service,
+            uninstall_service,
             refresh_peers,
             set_language,
             exit_app
