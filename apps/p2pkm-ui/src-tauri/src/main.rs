@@ -1081,7 +1081,8 @@ fn run_embedded_daemon() {
         let mut outgoing_overshoot: i32 = 0;
 
         loop {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            let sleep_ms = if was_suppressed { 1 } else { 4 };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             if last_desync_check.elapsed() >= Duration::from_millis(250) {
                 last_desync_check = std::time::Instant::now();
                 if hook_ctrl.is_suppressed()
@@ -1091,7 +1092,7 @@ fn run_embedded_daemon() {
                     unpark_cursor();
                 }
             }
-            if last_display_poll.elapsed() >= Duration::from_secs(1) {
+            if !was_suppressed && last_display_poll.elapsed() >= Duration::from_secs(1) {
                 last_display_poll = std::time::Instant::now();
                 let (fresh_node, fresh_rects, new_min_x, new_min_y, new_cx, new_cy) =
                     compute_local_display_snapshot(peer_id, &hostname);
@@ -1125,9 +1126,21 @@ fn run_embedded_daemon() {
             }
             was_suppressed = is_suppressed;
 
+            let mut pending_move: Option<(i32, i32)> = None;
+            let mut pending_scroll: Option<(i32, i32)> = None;
             while let Ok(ev) = cons.pop() {
                 match ev {
+                    RawInputEvent::MouseMove { dx, dy, .. } if is_suppressed => {
+                        let (px, py) = pending_move.unwrap_or((0, 0));
+                        pending_move = Some((px.saturating_add(dx), py.saturating_add(dy)));
+                    }
+                    RawInputEvent::MouseScroll { dx, dy } if is_suppressed => {
+                        let (px, py) = pending_scroll.unwrap_or((0, 0));
+                        pending_scroll = Some((px.saturating_add(dx), py.saturating_add(dy)));
+                    }
                     RawInputEvent::PanicHotkey => {
+                        pending_move = None;
+                        pending_scroll = None;
                         outgoing_overshoot = 0;
                         unpark_cursor();
                         node.revoke_focus(1).await;
@@ -1173,8 +1186,42 @@ fn run_embedded_daemon() {
                         }
                     }
                     other => {
+                        if let Some((dx, dy)) = pending_move.take() {
+                            if dx != 0 || dy != 0 {
+                                node.send_input_event(RawInputEvent::MouseMove {
+                                    dx,
+                                    dy,
+                                    abs_x: 0,
+                                    abs_y: 0,
+                                })
+                                .await;
+                            }
+                        }
+                        if let Some((dx, dy)) = pending_scroll.take() {
+                            if dx != 0 || dy != 0 {
+                                node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
+                                    .await;
+                            }
+                        }
                         node.send_input_event(other).await;
                     }
+                }
+            }
+            if let Some((dx, dy)) = pending_move.take() {
+                if dx != 0 || dy != 0 {
+                    node.send_input_event(RawInputEvent::MouseMove {
+                        dx,
+                        dy,
+                        abs_x: 0,
+                        abs_y: 0,
+                    })
+                    .await;
+                }
+            }
+            if let Some((dx, dy)) = pending_scroll.take() {
+                if dx != 0 || dy != 0 {
+                    node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
+                        .await;
                 }
             }
         }
@@ -1371,7 +1418,8 @@ fn main() {
         let mut last_desync_check = std::time::Instant::now();
         let mut outgoing_overshoot: i32 = 0;
         loop {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            let sleep_ms = if was_suppressed { 1 } else { 4 };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             if last_desync_check.elapsed() >= Duration::from_millis(250) {
                 last_desync_check = std::time::Instant::now();
                 if hook_bg.is_suppressed()
@@ -1382,7 +1430,7 @@ fn main() {
                     unpark_cursor();
                 }
             }
-            if last_display_poll.elapsed() >= Duration::from_secs(1) {
+            if !was_suppressed && last_display_poll.elapsed() >= Duration::from_secs(1) {
                 last_display_poll = std::time::Instant::now();
                 let (fresh_node, fresh_rects, new_min_x, new_min_y, new_cx, new_cy) =
                     compute_local_display_snapshot(peer_id, &hostname_bg);
@@ -1416,9 +1464,21 @@ fn main() {
             }
             was_suppressed = is_suppressed;
 
+            let mut pending_move: Option<(i32, i32)> = None;
+            let mut pending_scroll: Option<(i32, i32)> = None;
             while let Ok(ev) = cons.pop() {
                 match ev {
+                    RawInputEvent::MouseMove { dx, dy, .. } if is_suppressed => {
+                        let (px, py) = pending_move.unwrap_or((0, 0));
+                        pending_move = Some((px.saturating_add(dx), py.saturating_add(dy)));
+                    }
+                    RawInputEvent::MouseScroll { dx, dy } if is_suppressed => {
+                        let (px, py) = pending_scroll.unwrap_or((0, 0));
+                        pending_scroll = Some((px.saturating_add(dx), py.saturating_add(dy)));
+                    }
                     RawInputEvent::PanicHotkey => {
+                        pending_move = None;
+                        pending_scroll = None;
                         outgoing_overshoot = 0;
                         unpark_cursor();
                         node_bg.revoke_focus(1).await;
@@ -1465,8 +1525,46 @@ fn main() {
                         }
                     }
                     other => {
+                        if let Some((dx, dy)) = pending_move.take() {
+                            if dx != 0 || dy != 0 {
+                                node_bg
+                                    .send_input_event(RawInputEvent::MouseMove {
+                                        dx,
+                                        dy,
+                                        abs_x: 0,
+                                        abs_y: 0,
+                                    })
+                                    .await;
+                            }
+                        }
+                        if let Some((dx, dy)) = pending_scroll.take() {
+                            if dx != 0 || dy != 0 {
+                                node_bg
+                                    .send_input_event(RawInputEvent::MouseScroll { dx, dy })
+                                    .await;
+                            }
+                        }
                         node_bg.send_input_event(other).await;
                     }
+                }
+            }
+            if let Some((dx, dy)) = pending_move.take() {
+                if dx != 0 || dy != 0 {
+                    node_bg
+                        .send_input_event(RawInputEvent::MouseMove {
+                            dx,
+                            dy,
+                            abs_x: 0,
+                            abs_y: 0,
+                        })
+                        .await;
+                }
+            }
+            if let Some((dx, dy)) = pending_scroll.take() {
+                if dx != 0 || dy != 0 {
+                    node_bg
+                        .send_input_event(RawInputEvent::MouseScroll { dx, dy })
+                        .await;
                 }
             }
         }

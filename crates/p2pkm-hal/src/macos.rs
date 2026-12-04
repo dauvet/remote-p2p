@@ -229,13 +229,56 @@ extern "C" fn event_tap_callback(
             }
             // ScrollWheel (22)
             22 if suppressed => {
-                let dy = unsafe {
-                    CGEventGetIntegerValueField(event, EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1)
-                } as i32;
-                let dx = unsafe {
-                    CGEventGetIntegerValueField(event, EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2)
-                } as i32;
-                let _ = p.push(RawInputEvent::MouseScroll { dx, dy });
+                const CG_SCROLL_EVENT_IS_CONTINUOUS: u32 = 88;
+                const CG_SCROLL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
+                const CG_SCROLL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
+                // Normalize to Windows WHEEL_DELTA units (120 = 1 standard scroll notch)
+                // so Mac -> Windows scrolling has full native responsiveness instead of 1/120th notches.
+                let is_continuous =
+                    unsafe { CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_IS_CONTINUOUS) }
+                        != 0;
+                let (dx, dy) = if is_continuous {
+                    let py = unsafe {
+                        CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_POINT_DELTA_AXIS_1)
+                    } as i32;
+                    let px = unsafe {
+                        CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_POINT_DELTA_AXIS_2)
+                    } as i32;
+                    if px != 0 || py != 0 {
+                        (px.saturating_mul(4), py.saturating_mul(4))
+                    } else {
+                        let ly = unsafe {
+                            CGEventGetIntegerValueField(
+                                event,
+                                EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
+                            )
+                        } as i32;
+                        let lx = unsafe {
+                            CGEventGetIntegerValueField(
+                                event,
+                                EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+                            )
+                        } as i32;
+                        (lx.saturating_mul(40), ly.saturating_mul(40))
+                    }
+                } else {
+                    let ly = unsafe {
+                        CGEventGetIntegerValueField(
+                            event,
+                            EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
+                        )
+                    } as i32;
+                    let lx = unsafe {
+                        CGEventGetIntegerValueField(
+                            event,
+                            EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+                        )
+                    } as i32;
+                    (lx.saturating_mul(120), ly.saturating_mul(120))
+                };
+                if dx != 0 || dy != 0 {
+                    let _ = p.push(RawInputEvent::MouseScroll { dx, dy });
+                }
             }
             // KeyDown (10), KeyUp (11)
             10 | 11 if suppressed => {
@@ -346,10 +389,12 @@ pub struct MacInputInjector {
     active_flags: Mutex<CGEventFlags>,
     cursor_pos: Mutex<CGPoint>,
     last_click: Mutex<(std::time::Instant, CGPoint, i64, MouseButton)>,
+    cached_displays: Mutex<(std::time::Instant, Vec<DisplayInfo>)>,
 }
 
 impl MacInputInjector {
     pub fn new() -> Arc<Self> {
+        let initial_displays = enumerate_displays().unwrap_or_default();
         Arc::new(Self {
             held_keys: Mutex::new(HashSet::new()),
             held_buttons: Mutex::new(HashSet::new()),
@@ -361,16 +406,29 @@ impl MacInputInjector {
                 1,
                 MouseButton::Left,
             )),
+            cached_displays: Mutex::new((std::time::Instant::now(), initial_displays)),
         })
     }
 
     fn source() -> CGEventSource {
         CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap()
     }
+
+    fn clamp_to_cached_displays(&self, x: f64, y: f64, force_refresh: bool) -> CGPoint {
+        let mut guard = self.cached_displays.lock().unwrap();
+        if force_refresh || guard.0.elapsed() >= std::time::Duration::from_secs(2) {
+            if let Ok(fresh) = enumerate_displays() {
+                if !fresh.is_empty() {
+                    guard.1 = fresh;
+                }
+            }
+            guard.0 = std::time::Instant::now();
+        }
+        clamp_point_to_displays(x, y, &guard.1)
+    }
 }
 
-fn clamp_to_displays(x: f64, y: f64) -> CGPoint {
-    let displays = enumerate_displays().unwrap_or_default();
+fn clamp_point_to_displays(x: f64, y: f64, displays: &[DisplayInfo]) -> CGPoint {
     if displays.is_empty() {
         let bounds = CGDisplay::main().bounds();
         let max_x = (bounds.origin.x + bounds.size.width - 1.0).max(bounds.origin.x);
@@ -379,7 +437,7 @@ fn clamp_to_displays(x: f64, y: f64) -> CGPoint {
     }
     let mut best = CGPoint::new(x, y);
     let mut best_dist = f64::MAX;
-    for d in &displays {
+    for d in displays {
         let min_x = d.x as f64;
         let min_y = d.y as f64;
         let max_x = (d.x + d.width as i32 - 1) as f64;
@@ -402,7 +460,7 @@ impl InputInjector for MacInputInjector {
     fn inject_mouse_move(&self, dx: i32, dy: i32) {
         let pos = {
             let mut p = self.cursor_pos.lock().unwrap();
-            let clamped = clamp_to_displays(p.x + dx as f64, p.y + dy as f64);
+            let clamped = self.clamp_to_cached_displays(p.x + dx as f64, p.y + dy as f64, false);
             *p = clamped;
             clamped
         };
@@ -428,7 +486,7 @@ impl InputInjector for MacInputInjector {
     }
 
     fn inject_mouse_abs(&self, x: i32, y: i32) {
-        let clamped = clamp_to_displays(x as f64, y as f64);
+        let clamped = self.clamp_to_cached_displays(x as f64, y as f64, true);
         {
             let mut pos = self.cursor_pos.lock().unwrap();
             *pos = clamped;
@@ -490,16 +548,22 @@ impl InputInjector for MacInputInjector {
     }
 
     fn inject_mouse_scroll(&self, dx: i32, dy: i32) {
+        let scale = |v: i32| -> i64 {
+            if v == 0 {
+                0
+            } else {
+                let s = (v as f64 / 30.0).round() as i64;
+                if s == 0 {
+                    v.signum() as i64
+                } else {
+                    s
+                }
+            }
+        };
         if let Ok(ev) = CGEvent::new(Self::source()) {
             ev.set_type(CGEventType::ScrollWheel);
-            ev.set_integer_value_field(
-                EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
-                (dy / 12) as i64,
-            );
-            ev.set_integer_value_field(
-                EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
-                (dx / 12) as i64,
-            );
+            ev.set_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1, scale(dy));
+            ev.set_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2, scale(dx));
             ev.set_integer_value_field(
                 EventField::EVENT_SOURCE_USER_DATA,
                 INJECTED_MAGIC_TAG as i64,

@@ -873,7 +873,8 @@ impl MeshNode {
                     dx: dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                     dy: dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                 };
-                let _ = send_reliable(&conn, &pkt).await;
+                // Send scroll over QUIC datagram (zero stream-open latency / no head-of-line blocking).
+                let _ = conn.send_datagram(pkt.to_bytes());
             }
             RawInputEvent::Key { hid_usage, pressed } => {
                 let _ = send_reliable(

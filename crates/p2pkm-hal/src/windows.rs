@@ -7,6 +7,7 @@ use rtrb::Producer;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -57,6 +58,19 @@ struct HookState {
 
 thread_local! {
     static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+}
+
+/// Raises Windows OS timer resolution from 15.625ms (64Hz) to 1ms (1000Hz) so headless
+/// daemon / service loops wake up smoothly without 15ms quantization jitter.
+pub fn enable_high_res_timer() {
+    unsafe {
+        let _ = timeBeginPeriod(1);
+    }
 }
 
 pub fn enable_per_monitor_dpi() {
@@ -344,61 +358,215 @@ pub fn run_hook_loop(ctrl: Arc<HookControl>, prod: Producer<RawInputEvent>) -> R
     Ok(())
 }
 
+const CURSOR_POS_UNKNOWN: i64 = i64::MIN;
+
+#[inline]
+fn pack_cursor_pos(x: i32, y: i32) -> i64 {
+    ((x as i64) << 32) | (y as u32 as i64)
+}
+
+#[inline]
+fn unpack_cursor_pos(v: i64) -> Option<(i32, i32)> {
+    if v == CURSOR_POS_UNKNOWN {
+        None
+    } else {
+        Some(((v >> 32) as i32, v as u32 as i32))
+    }
+}
+
 enum InjectorCmd {
-    SendInputs(Vec<INPUT>),
+    MouseMove(i32, i32),
     MoveAbs(i32, i32),
-    GetCursorPos(std::sync::mpsc::SyncSender<Option<(i32, i32)>>),
-    IsInteractive(std::sync::mpsc::SyncSender<bool>),
+    MouseScroll(i32, i32),
+    SendInputOne(INPUT),
+    RefreshInteractive,
 }
 
 pub struct WinInputInjector {
     held_keys: Mutex<HashSet<u16>>,
     held_buttons: Mutex<HashSet<MouseButton>>,
     tx: Mutex<std::sync::mpsc::Sender<InjectorCmd>>,
+    desktop_interactive: Arc<AtomicBool>,
+    cached_cursor: Arc<AtomicI64>,
+}
+
+#[inline]
+unsafe fn send_inputs_with_reattach(
+    inputs: &[INPUT],
+    send_denied_until: &mut Option<std::time::Instant>,
+    desktop_interactive: &AtomicBool,
+) -> bool {
+    let sent = SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+    if sent > 0 {
+        *send_denied_until = None;
+        desktop_interactive.store(true, Ordering::Relaxed);
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    let reattached = attach_thread_to_active_input_desktop();
+    let retry = if reattached.is_ok() {
+        SendInput(inputs, std::mem::size_of::<INPUT>() as i32)
+    } else {
+        0
+    };
+    if retry > 0 {
+        *send_denied_until = None;
+        desktop_interactive.store(true, Ordering::Relaxed);
+        return true;
+    }
+    if send_inputs_on_fresh_desktop_thread(inputs.to_vec()) {
+        *send_denied_until = None;
+        desktop_interactive.store(true, Ordering::Relaxed);
+        return true;
+    }
+    *send_denied_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+    desktop_interactive.store(false, Ordering::Relaxed);
+    tracing::warn!(%err, ?reattached, "WinInputInjector SendInput returned 0 even on fresh desktop thread");
+    false
 }
 
 impl WinInputInjector {
     pub fn new() -> Arc<Self> {
+        enable_high_res_timer();
         enable_per_monitor_dpi();
         let (tx, rx) = std::sync::mpsc::channel::<InjectorCmd>();
+        let desktop_interactive = Arc::new(AtomicBool::new(true));
+        let cached_cursor = Arc::new(AtomicI64::new(
+            get_cursor_pos()
+                .map(|(x, y)| pack_cursor_pos(x, y))
+                .unwrap_or(CURSOR_POS_UNKNOWN),
+        ));
+        let interactive_bg = Arc::clone(&desktop_interactive);
+        let cursor_bg = Arc::clone(&cached_cursor);
         std::thread::Builder::new()
             .name("p2premote-win-injector".into())
             .spawn(move || {
-                // Do NOT call SetProcessDpiAwarenessContext/USER32 init here so SetThreadDesktop
-                // can freely switch between Default and Winlogon desktops.
+                // Elevate injector thread priority so DWM/window drags stay silky smooth,
+                // while avoiding USER32 window creation so SetThreadDesktop(Winlogon) works.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                }
                 let mut send_denied_until: Option<std::time::Instant> = None;
-                while let Ok(cmd) = rx.recv() {
-                    if get_cursor_pos().is_none() {
-                        let _ = attach_thread_to_active_input_desktop();
-                    }
+                let mut pending_cmd: Option<InjectorCmd> = None;
+                loop {
+                    let cmd = match pending_cmd.take() {
+                        Some(c) => c,
+                        None => match rx.recv() {
+                            Ok(c) => c,
+                            Err(_) => break,
+                        },
+                    };
                     match cmd {
-                        InjectorCmd::SendInputs(inputs) => {
-                            if !inputs.is_empty() {
+                        InjectorCmd::MouseMove(mut dx, mut dy) => {
+                            // Coalesce back-to-back queued mouse moves into a single SendInput
+                            // so rapid drags never build up a queue behind DWM/window moves.
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    InjectorCmd::MouseMove(nx, ny) => {
+                                        dx = dx.saturating_add(nx);
+                                        dy = dy.saturating_add(ny);
+                                    }
+                                    other => {
+                                        pending_cmd = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if dx != 0 || dy != 0 {
+                                let input = INPUT {
+                                    r#type: INPUT_MOUSE,
+                                    Anonymous: INPUT_0 {
+                                        mi: MOUSEINPUT {
+                                            dx,
+                                            dy,
+                                            mouseData: 0,
+                                            dwFlags: MOUSEEVENTF_MOVE,
+                                            time: 0,
+                                            dwExtraInfo: INJECTED_MAGIC_TAG,
+                                        },
+                                    },
+                                };
                                 unsafe {
-                                    let sent =
-                                        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                                    if sent == 0 {
-                                        let err = std::io::Error::last_os_error();
-                                        let reattached = attach_thread_to_active_input_desktop();
-                                        let retry = if reattached.is_ok() {
-                                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32)
-                                        } else {
-                                            0
-                                        };
-                                        if retry == 0 {
-                                            // Fallback: run on a brand-new thread with zero USER32 state
-                                            if !send_inputs_on_fresh_desktop_thread(inputs) {
-                                                send_denied_until = Some(
-                                                    std::time::Instant::now()
-                                                        + std::time::Duration::from_secs(1),
-                                                );
-                                                tracing::warn!(%err, ?reattached, "WinInputInjector SendInput returned 0 even on fresh desktop thread");
-                                            }
+                                    if send_inputs_with_reattach(
+                                        &[input],
+                                        &mut send_denied_until,
+                                        &interactive_bg,
+                                    ) {
+                                        if let Some((cx, cy)) = get_cursor_pos() {
+                                            cursor_bg.store(
+                                                pack_cursor_pos(cx, cy),
+                                                Ordering::Relaxed,
+                                            );
                                         }
                                     }
                                 }
                             }
                         }
+                        InjectorCmd::MouseScroll(mut dx, mut dy) => {
+                            // Coalesce back-to-back queued scroll events for smooth, responsive scrolling.
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    InjectorCmd::MouseScroll(nx, ny) => {
+                                        dx = dx.saturating_add(nx);
+                                        dy = dy.saturating_add(ny);
+                                    }
+                                    other => {
+                                        pending_cmd = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            let mut buf = [INPUT::default(); 2];
+                            let mut len = 0usize;
+                            if dy != 0 {
+                                buf[len] = INPUT {
+                                    r#type: INPUT_MOUSE,
+                                    Anonymous: INPUT_0 {
+                                        mi: MOUSEINPUT {
+                                            dx: 0,
+                                            dy: 0,
+                                            mouseData: dy as u32,
+                                            dwFlags: MOUSEEVENTF_WHEEL,
+                                            time: 0,
+                                            dwExtraInfo: INJECTED_MAGIC_TAG,
+                                        },
+                                    },
+                                };
+                                len += 1;
+                            }
+                            if dx != 0 {
+                                buf[len] = INPUT {
+                                    r#type: INPUT_MOUSE,
+                                    Anonymous: INPUT_0 {
+                                        mi: MOUSEINPUT {
+                                            dx: 0,
+                                            dy: 0,
+                                            mouseData: dx as u32,
+                                            dwFlags: MOUSEEVENTF_HWHEEL,
+                                            time: 0,
+                                            dwExtraInfo: INJECTED_MAGIC_TAG,
+                                        },
+                                    },
+                                };
+                                len += 1;
+                            }
+                            if len > 0 {
+                                unsafe {
+                                    send_inputs_with_reattach(
+                                        &buf[..len],
+                                        &mut send_denied_until,
+                                        &interactive_bg,
+                                    );
+                                }
+                            }
+                        }
+                        InjectorCmd::SendInputOne(input) => unsafe {
+                            send_inputs_with_reattach(
+                                &[input],
+                                &mut send_denied_until,
+                                &interactive_bg,
+                            );
+                        },
                         InjectorCmd::MoveAbs(x, y) => unsafe {
                             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
                             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -421,27 +589,35 @@ impl WinInputInjector {
                                     },
                                 },
                             };
-                            let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-                            if sent == 0 {
-                                let _ = attach_thread_to_active_input_desktop();
-                                let retry =
-                                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-                                if retry == 0 && !send_inputs_on_fresh_desktop_thread(vec![input]) {
-                                    let _ = SetCursorPos(x, y);
-                                }
+                            if !send_inputs_with_reattach(
+                                &[input],
+                                &mut send_denied_until,
+                                &interactive_bg,
+                            ) {
+                                let _ = SetCursorPos(x, y);
+                            }
+                            if let Some((cx, cy)) = get_cursor_pos() {
+                                cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Relaxed);
                             }
                         },
-                        InjectorCmd::GetCursorPos(reply) => {
-                            let _ = reply.send(get_cursor_pos());
-                        }
-                        InjectorCmd::IsInteractive(reply) => {
+                        InjectorCmd::RefreshInteractive => {
                             let denied = send_denied_until
                                 .map(|until| std::time::Instant::now() < until)
                                 .unwrap_or(false);
-                            let ok = !denied
-                                && (get_cursor_pos().is_some()
-                                    || attach_thread_to_active_input_desktop().is_ok());
-                            let _ = reply.send(ok);
+                            let ok = if denied {
+                                false
+                            } else if let Some((cx, cy)) = get_cursor_pos() {
+                                cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Relaxed);
+                                true
+                            } else if attach_thread_to_active_input_desktop().is_ok() {
+                                if let Some((cx, cy)) = get_cursor_pos() {
+                                    cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Relaxed);
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            interactive_bg.store(ok, Ordering::Relaxed);
                         }
                     }
                 }
@@ -452,6 +628,8 @@ impl WinInputInjector {
             held_keys: Mutex::new(HashSet::new()),
             held_buttons: Mutex::new(HashSet::new()),
             tx: Mutex::new(tx),
+            desktop_interactive,
+            cached_cursor,
         })
     }
 
@@ -464,20 +642,7 @@ impl WinInputInjector {
 
 impl InputInjector for WinInputInjector {
     fn inject_mouse_move(&self, dx: i32, dy: i32) {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: INJECTED_MAGIC_TAG,
-                },
-            },
-        };
-        self.send_cmd(InjectorCmd::SendInputs(vec![input]));
+        self.send_cmd(InjectorCmd::MouseMove(dx, dy));
     }
 
     fn inject_mouse_abs(&self, x: i32, y: i32) {
@@ -518,43 +683,12 @@ impl InputInjector for WinInputInjector {
                 },
             },
         };
-        self.send_cmd(InjectorCmd::SendInputs(vec![input]));
+        self.send_cmd(InjectorCmd::SendInputOne(input));
     }
 
     fn inject_mouse_scroll(&self, dx: i32, dy: i32) {
-        let mut inputs = Vec::with_capacity(2);
-        if dy != 0 {
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: dy as u32,
-                        dwFlags: MOUSEEVENTF_WHEEL,
-                        time: 0,
-                        dwExtraInfo: INJECTED_MAGIC_TAG,
-                    },
-                },
-            });
-        }
-        if dx != 0 {
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: dx as u32,
-                        dwFlags: MOUSEEVENTF_HWHEEL,
-                        time: 0,
-                        dwExtraInfo: INJECTED_MAGIC_TAG,
-                    },
-                },
-            });
-        }
-        if !inputs.is_empty() {
-            self.send_cmd(InjectorCmd::SendInputs(inputs));
+        if dx != 0 || dy != 0 {
+            self.send_cmd(InjectorCmd::MouseScroll(dx, dy));
         }
     }
 
@@ -587,7 +721,7 @@ impl InputInjector for WinInputInjector {
                     },
                 },
             };
-            self.send_cmd(InjectorCmd::SendInputs(vec![input]));
+            self.send_cmd(InjectorCmd::SendInputOne(input));
         }
     }
 
@@ -603,20 +737,26 @@ impl InputInjector for WinInputInjector {
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        self.send_cmd(InjectorCmd::GetCursorPos(reply_tx));
-        reply_rx
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .ok()
-            .flatten()
+        // Fast path (<1us, zero channel hops) on the Default desktop.
+        // Falls back to the injector thread's cached atomic position on Winlogon Lock Screen.
+        if let Some(pos) = get_cursor_pos() {
+            self.cached_cursor
+                .store(pack_cursor_pos(pos.0, pos.1), Ordering::Relaxed);
+            Some(pos)
+        } else {
+            unpack_cursor_pos(self.cached_cursor.load(Ordering::Relaxed))
+        }
     }
 
     fn is_desktop_interactive(&self) -> bool {
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        self.send_cmd(InjectorCmd::IsInteractive(reply_tx));
-        reply_rx
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .unwrap_or(false)
+        // Fast lock-free path on Default desktop: GetCursorPos succeeds directly.
+        if get_cursor_pos().is_some() {
+            return self.desktop_interactive.load(Ordering::Relaxed);
+        }
+        // Calling thread cannot see cursor (e.g. Lock Screen / Winlogon): ask injector thread
+        // to refresh asynchronously without ever blocking the Tokio worker thread.
+        self.send_cmd(InjectorCmd::RefreshInteractive);
+        self.desktop_interactive.load(Ordering::Relaxed)
     }
 }
 

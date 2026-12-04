@@ -384,8 +384,9 @@ async fn main() {
     let mut outgoing_overshoot: i32 = 0;
 
     loop {
-        tokio::time::sleep(Duration::from_millis(2)).await;
-        if last_sync.elapsed() >= Duration::from_secs(1) {
+        let sleep_ms = if was_suppressed { 1 } else { 4 };
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        if !was_suppressed && last_sync.elapsed() >= Duration::from_secs(1) {
             last_sync = std::time::Instant::now();
             let cfg_r = config_state.read().await.clone();
             let mut vd = desktop.write().await;
@@ -401,9 +402,21 @@ async fn main() {
         }
         was_suppressed = is_suppressed;
 
+        let mut pending_move: Option<(i32, i32)> = None;
+        let mut pending_scroll: Option<(i32, i32)> = None;
         while let Ok(ev) = cons.pop() {
             match ev {
+                RawInputEvent::MouseMove { dx, dy, .. } if is_suppressed => {
+                    let (px, py) = pending_move.unwrap_or((0, 0));
+                    pending_move = Some((px.saturating_add(dx), py.saturating_add(dy)));
+                }
+                RawInputEvent::MouseScroll { dx, dy } if is_suppressed => {
+                    let (px, py) = pending_scroll.unwrap_or((0, 0));
+                    pending_scroll = Some((px.saturating_add(dx), py.saturating_add(dy)));
+                }
                 RawInputEvent::PanicHotkey => {
+                    pending_move = None;
+                    pending_scroll = None;
                     info!("Panic hotkey pressed! Returning to LOCAL");
                     outgoing_overshoot = 0;
                     unpark_cursor();
@@ -452,8 +465,42 @@ async fn main() {
                     }
                 }
                 other => {
+                    if let Some((dx, dy)) = pending_move.take() {
+                        if dx != 0 || dy != 0 {
+                            node.send_input_event(RawInputEvent::MouseMove {
+                                dx,
+                                dy,
+                                abs_x: 0,
+                                abs_y: 0,
+                            })
+                            .await;
+                        }
+                    }
+                    if let Some((dx, dy)) = pending_scroll.take() {
+                        if dx != 0 || dy != 0 {
+                            node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
+                                .await;
+                        }
+                    }
                     node.send_input_event(other).await;
                 }
+            }
+        }
+        if let Some((dx, dy)) = pending_move.take() {
+            if dx != 0 || dy != 0 {
+                node.send_input_event(RawInputEvent::MouseMove {
+                    dx,
+                    dy,
+                    abs_x: 0,
+                    abs_y: 0,
+                })
+                .await;
+            }
+        }
+        if let Some((dx, dy)) = pending_scroll.take() {
+            if dx != 0 || dy != 0 {
+                node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
+                    .await;
             }
         }
     }
