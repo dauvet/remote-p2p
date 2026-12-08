@@ -91,6 +91,11 @@ fn make_quic_configs() -> Result<(ServerConfig, ClientConfig), NetError> {
     let mut transport_cfg = quinn::TransportConfig::default();
     transport_cfg.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     transport_cfg.keep_alive_interval(Some(Duration::from_secs(3)));
+    // LAN low-latency tuning: fast initial RTT and tight datagram send buffer so Wi-Fi hiccups
+    // never queue stale mouse-move datagrams (eliminating bufferbloat lag).
+    transport_cfg.initial_rtt(Duration::from_millis(5));
+    transport_cfg.datagram_send_buffer_size(8 * 1024);
+    transport_cfg.datagram_receive_buffer_size(Some(64 * 1024));
     let transport_cfg = Arc::new(transport_cfg);
 
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(

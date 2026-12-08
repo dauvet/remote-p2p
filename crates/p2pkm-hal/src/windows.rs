@@ -267,6 +267,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     }
                     _ => {}
                 }
+                st.ctrl.notify_input();
             }
         });
 
@@ -314,6 +315,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                             hid_usage: hid,
                             pressed,
                         });
+                        st.ctrl.notify_input();
                     }
                 }
             }
@@ -385,6 +387,7 @@ enum InjectorCmd {
 pub struct WinInputInjector {
     held_keys: Mutex<HashSet<u16>>,
     held_buttons: Mutex<HashSet<MouseButton>>,
+    button_held: Arc<AtomicBool>,
     tx: Mutex<std::sync::mpsc::Sender<InjectorCmd>>,
     desktop_interactive: Arc<AtomicBool>,
     cached_cursor: Arc<AtomicI64>,
@@ -431,6 +434,7 @@ impl WinInputInjector {
         enable_per_monitor_dpi();
         let (tx, rx) = std::sync::mpsc::channel::<InjectorCmd>();
         let desktop_interactive = Arc::new(AtomicBool::new(true));
+        let button_held = Arc::new(AtomicBool::new(false));
         let cached_cursor = Arc::new(AtomicI64::new(
             get_cursor_pos()
                 .map(|(x, y)| pack_cursor_pos(x, y))
@@ -438,6 +442,7 @@ impl WinInputInjector {
         ));
         let interactive_bg = Arc::clone(&desktop_interactive);
         let cursor_bg = Arc::clone(&cached_cursor);
+        let button_held_bg = Arc::clone(&button_held);
         std::thread::Builder::new()
             .name("p2premote-win-injector".into())
             .spawn(move || {
@@ -448,6 +453,12 @@ impl WinInputInjector {
                 }
                 let mut send_denied_until: Option<std::time::Instant> = None;
                 let mut pending_cmd: Option<InjectorCmd> = None;
+                let mut last_drag_send =
+                    std::time::Instant::now() - std::time::Duration::from_millis(20);
+                // Windows 10/11 DWM modal window-drag loops (WM_MOVING) stutter when fed
+                // >125Hz SendInput floods. Pacing drags to 8ms (~125Hz) while coalescing
+                // every pixel keeps drags silky-smooth with 0 lost motion.
+                const DRAG_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
                 loop {
                     let cmd = match pending_cmd.take() {
                         Some(c) => c,
@@ -458,8 +469,7 @@ impl WinInputInjector {
                     };
                     match cmd {
                         InjectorCmd::MouseMove(mut dx, mut dy) => {
-                            // Coalesce back-to-back queued mouse moves into a single SendInput
-                            // so rapid drags never build up a queue behind DWM/window moves.
+                            // Coalesce back-to-back queued mouse moves into a single SendInput.
                             while let Ok(next) = rx.try_recv() {
                                 match next {
                                     InjectorCmd::MouseMove(nx, ny) => {
@@ -471,6 +481,33 @@ impl WinInputInjector {
                                         break;
                                     }
                                 }
+                            }
+                            // When dragging (mouse button held) and no non-move command is waiting,
+                            // coalesce deltas up to DRAG_MIN_INTERVAL so DWM never chokes.
+                            if pending_cmd.is_none() && button_held_bg.load(Ordering::Relaxed) {
+                                let elapsed = last_drag_send.elapsed();
+                                if elapsed < DRAG_MIN_INTERVAL {
+                                    let deadline = std::time::Instant::now()
+                                        + (DRAG_MIN_INTERVAL - elapsed);
+                                    loop {
+                                        let now = std::time::Instant::now();
+                                        if now >= deadline {
+                                            break;
+                                        }
+                                        match rx.recv_timeout(deadline - now) {
+                                            Ok(InjectorCmd::MouseMove(nx, ny)) => {
+                                                dx = dx.saturating_add(nx);
+                                                dy = dy.saturating_add(ny);
+                                            }
+                                            Ok(other) => {
+                                                pending_cmd = Some(other);
+                                                break;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                                last_drag_send = std::time::Instant::now();
                             }
                             if dx != 0 || dy != 0 {
                                 let input = INPUT {
@@ -627,6 +664,7 @@ impl WinInputInjector {
         Arc::new(Self {
             held_keys: Mutex::new(HashSet::new()),
             held_buttons: Mutex::new(HashSet::new()),
+            button_held,
             tx: Mutex::new(tx),
             desktop_interactive,
             cached_cursor,
@@ -657,6 +695,7 @@ impl InputInjector for WinInputInjector {
             } else {
                 guard.remove(&button);
             }
+            self.button_held.store(!guard.is_empty(), Ordering::Relaxed);
         }
         let (flags, mouse_data) = match (button, pressed) {
             (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),

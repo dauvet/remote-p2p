@@ -362,6 +362,11 @@ async fn main() {
     }
 
     // Lock-free SPSC ring buffer between OS hook thread and async runtime
+    let input_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let n = Arc::clone(&input_notify);
+        hook_ctrl.set_waker(move || n.notify_one());
+    }
     let (prod, mut cons) = RingBuffer::<RawInputEvent>::new(4096);
     let hook_ctrl_thread = Arc::clone(&hook_ctrl);
     std::thread::Builder::new()
@@ -378,14 +383,24 @@ async fn main() {
         })
         .expect("Failed to spawn OS hook thread");
 
+    const MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
     let mut was_suppressed = false;
     let mut last_focus_req = std::time::Instant::now() - Duration::from_secs(1);
     let mut last_sync = std::time::Instant::now() - Duration::from_secs(5);
+    let mut last_move_sent = std::time::Instant::now() - MOVE_COALESCE_INTERVAL;
     let mut outgoing_overshoot: i32 = 0;
+    let mut pending_move: Option<(i32, i32)> = None;
+    let mut pending_scroll: Option<(i32, i32)> = None;
 
     loop {
-        let sleep_ms = if was_suppressed { 1 } else { 4 };
-        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        let wait_dur = if pending_move.is_some() {
+            MOVE_COALESCE_INTERVAL.saturating_sub(last_move_sent.elapsed())
+        } else {
+            Duration::from_millis(16)
+        };
+        if !wait_dur.is_zero() {
+            let _ = tokio::time::timeout(wait_dur, input_notify.notified()).await;
+        }
         if !was_suppressed && last_sync.elapsed() >= Duration::from_secs(1) {
             last_sync = std::time::Instant::now();
             let cfg_r = config_state.read().await.clone();
@@ -395,15 +410,17 @@ async fn main() {
         let is_suppressed = hook_ctrl.is_suppressed();
         if is_suppressed && !was_suppressed {
             outgoing_overshoot = 0;
+            pending_move = None;
+            pending_scroll = None;
             park_cursor(center_x, center_y);
         } else if !is_suppressed && was_suppressed {
             outgoing_overshoot = 0;
+            pending_move = None;
+            pending_scroll = None;
             unpark_cursor();
         }
         was_suppressed = is_suppressed;
 
-        let mut pending_move: Option<(i32, i32)> = None;
-        let mut pending_scroll: Option<(i32, i32)> = None;
         while let Ok(ev) = cons.pop() {
             match ev {
                 RawInputEvent::MouseMove { dx, dy, .. } if is_suppressed => {
@@ -486,21 +503,24 @@ async fn main() {
                 }
             }
         }
-        if let Some((dx, dy)) = pending_move.take() {
-            if dx != 0 || dy != 0 {
-                node.send_input_event(RawInputEvent::MouseMove {
-                    dx,
-                    dy,
-                    abs_x: 0,
-                    abs_y: 0,
-                })
-                .await;
-            }
-        }
         if let Some((dx, dy)) = pending_scroll.take() {
             if dx != 0 || dy != 0 {
                 node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
                     .await;
+            }
+        }
+        if last_move_sent.elapsed() >= MOVE_COALESCE_INTERVAL {
+            if let Some((dx, dy)) = pending_move.take() {
+                if dx != 0 || dy != 0 {
+                    node.send_input_event(RawInputEvent::MouseMove {
+                        dx,
+                        dy,
+                        abs_x: 0,
+                        abs_y: 0,
+                    })
+                    .await;
+                    last_move_sent = std::time::Instant::now();
+                }
             }
         }
     }

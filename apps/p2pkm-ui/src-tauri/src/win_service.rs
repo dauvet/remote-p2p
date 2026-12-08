@@ -48,10 +48,15 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 fn log_line(msg: &str) {
-    let dir = std::env::var("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
-        .join("p2premote");
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| {
+            std::env::var("PROGRAMDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
+                .join("p2premote")
+        });
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("service.log");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
@@ -147,6 +152,13 @@ pub fn install_and_start_service() -> Result<(), String> {
         .unwrap_or(false);
     if !same_path {
         std::fs::copy(&cur, &target_exe).map_err(|e| format!("Copy to Program Files failed: {e}"))?;
+        if let Some(cur_dir) = cur.parent() {
+            let src_cfg = cur_dir.join("config.json");
+            let dst_cfg = install_dir.join("config.json");
+            if src_cfg.exists() && !dst_cfg.exists() {
+                let _ = std::fs::copy(&src_cfg, &dst_cfg);
+            }
+        }
     }
 
     let bin_path = format!("\"{}\" --service", target_exe.display());

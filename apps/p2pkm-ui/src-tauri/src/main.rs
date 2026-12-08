@@ -503,7 +503,7 @@ fn pid_file_path() -> PathBuf {
 fn ensure_single_instance() -> bool {
     use std::io::Write;
     let addr: SocketAddr = "127.0.0.1:51997".parse().unwrap();
-    if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+    if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(30)) {
         let _ = stream.write_all(b"SHOW");
         return false; // Existing healthy instance is running
     }
@@ -514,18 +514,24 @@ fn ensure_single_instance() -> bool {
         if let Ok(old_pid) = pid_str.trim().parse::<u32>() {
             if old_pid != std::process::id() {
                 #[cfg(target_os = "windows")]
-                {
+                let killed = {
                     use std::os::windows::process::CommandExt;
-                    let _ = std::process::Command::new("taskkill")
+                    std::process::Command::new("taskkill")
                         .args(["/F", "/PID", &old_pid.to_string()])
                         .creation_flags(0x0800_0000)
-                        .output();
-                }
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                };
                 #[cfg(not(target_os = "windows"))]
-                let _ = std::process::Command::new("kill")
+                let killed = std::process::Command::new("kill")
                     .args(["-9", &old_pid.to_string()])
-                    .output();
-                std::thread::sleep(Duration::from_millis(200));
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if killed {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
             }
         }
     }
@@ -624,7 +630,7 @@ fn post_local_service_api(path: &str) {
 
 fn is_service_daemon_running() -> bool {
     let addr: SocketAddr = "127.0.0.1:51998".parse().unwrap();
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(30)).is_ok()
 }
 
 /// Thin-client UI mode: attaches the native P2P Remote window & System Tray directly to the
@@ -739,18 +745,15 @@ fn run_embedded_daemon() {
 
     const EMBEDDED_HTML: &str = include_str!("../../dist/index.html");
 
-    let prog_data = std::env::var("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
-        .join("p2premote");
-    let _ = std::fs::create_dir_all(&prog_data);
-    let log_anchor = prog_data.join("config.json");
-    let _ = init_logging(&log_anchor);
-    info!("Starting P2P Remote embedded --daemon (SYSTEM + TokenUIAccess)");
+    let config_path = AppConfig::default_path();
+    let _ = init_logging(&config_path);
+    info!(?config_path, "Starting P2P Remote embedded --daemon (SYSTEM + TokenUIAccess)");
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let config_path = prog_data.join("config.json");
     let cfg = AppConfig::load_from(&config_path);
+    if !config_path.exists() {
+        let _ = cfg.save_to(&config_path);
+    }
     let peer_id: PeerId = *Uuid::new_v4().as_bytes();
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -1063,6 +1066,11 @@ fn run_embedded_daemon() {
         });
 
         // 4. OS hook loop
+        let input_notify = Arc::new(tokio::sync::Notify::new());
+        {
+            let n = Arc::clone(&input_notify);
+            hook_ctrl.set_waker(move || n.notify_one());
+        }
         let (prod, mut cons) = RingBuffer::<RawInputEvent>::new(4096);
         let h_thread = Arc::clone(&hook_ctrl);
         std::thread::Builder::new()
@@ -1074,15 +1082,25 @@ fn run_embedded_daemon() {
             })
             .expect("Failed to spawn OS hook thread");
 
+        const MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
         let mut was_suppressed = false;
         let mut last_focus_req = std::time::Instant::now() - Duration::from_secs(1);
         let mut last_display_poll = std::time::Instant::now();
         let mut last_desync_check = std::time::Instant::now();
+        let mut last_move_sent = std::time::Instant::now() - MOVE_COALESCE_INTERVAL;
         let mut outgoing_overshoot: i32 = 0;
+        let mut pending_move: Option<(i32, i32)> = None;
+        let mut pending_scroll: Option<(i32, i32)> = None;
 
         loop {
-            let sleep_ms = if was_suppressed { 1 } else { 4 };
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            let wait_dur = if pending_move.is_some() {
+                MOVE_COALESCE_INTERVAL.saturating_sub(last_move_sent.elapsed())
+            } else {
+                Duration::from_millis(16)
+            };
+            if !wait_dur.is_zero() {
+                let _ = tokio::time::timeout(wait_dur, input_notify.notified()).await;
+            }
             if last_desync_check.elapsed() >= Duration::from_millis(250) {
                 last_desync_check = std::time::Instant::now();
                 if hook_ctrl.is_suppressed()
@@ -1119,15 +1137,17 @@ fn run_embedded_daemon() {
             let is_suppressed = hook_ctrl.is_suppressed();
             if is_suppressed && !was_suppressed {
                 outgoing_overshoot = 0;
+                pending_move = None;
+                pending_scroll = None;
                 park_cursor(center_x, center_y);
             } else if !is_suppressed && was_suppressed {
                 outgoing_overshoot = 0;
+                pending_move = None;
+                pending_scroll = None;
                 unpark_cursor();
             }
             was_suppressed = is_suppressed;
 
-            let mut pending_move: Option<(i32, i32)> = None;
-            let mut pending_scroll: Option<(i32, i32)> = None;
             while let Ok(ev) = cons.pop() {
                 match ev {
                     RawInputEvent::MouseMove { dx, dy, .. } if is_suppressed => {
@@ -1207,21 +1227,24 @@ fn run_embedded_daemon() {
                     }
                 }
             }
-            if let Some((dx, dy)) = pending_move.take() {
-                if dx != 0 || dy != 0 {
-                    node.send_input_event(RawInputEvent::MouseMove {
-                        dx,
-                        dy,
-                        abs_x: 0,
-                        abs_y: 0,
-                    })
-                    .await;
-                }
-            }
             if let Some((dx, dy)) = pending_scroll.take() {
                 if dx != 0 || dy != 0 {
                     node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
                         .await;
+                }
+            }
+            if last_move_sent.elapsed() >= MOVE_COALESCE_INTERVAL {
+                if let Some((dx, dy)) = pending_move.take() {
+                    if dx != 0 || dy != 0 {
+                        node.send_input_event(RawInputEvent::MouseMove {
+                            dx,
+                            dy,
+                            abs_x: 0,
+                            abs_y: 0,
+                        })
+                        .await;
+                        last_move_sent = std::time::Instant::now();
+                    }
                 }
             }
         }
@@ -1265,6 +1288,9 @@ fn main() {
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let cfg = AppConfig::load_from(&config_path);
+    if !config_path.exists() {
+        let _ = cfg.save_to(&config_path);
+    }
 
     let peer_id: PeerId = *Uuid::new_v4().as_bytes();
     let hostname = std::env::var("COMPUTERNAME")
@@ -1396,6 +1422,11 @@ fn main() {
         });
 
         // OS hook loop
+        let input_notify = Arc::new(tokio::sync::Notify::new());
+        {
+            let n = Arc::clone(&input_notify);
+            hook_bg.set_waker(move || n.notify_one());
+        }
         let (prod, mut cons) = RingBuffer::<RawInputEvent>::new(4096);
         let h_thread = Arc::clone(&hook_bg);
         std::thread::Builder::new()
@@ -1412,14 +1443,24 @@ fn main() {
             })
             .expect("Failed to spawn OS hook thread");
 
+        const MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
         let mut was_suppressed = false;
         let mut last_focus_req = std::time::Instant::now() - Duration::from_secs(1);
         let mut last_display_poll = std::time::Instant::now();
         let mut last_desync_check = std::time::Instant::now();
+        let mut last_move_sent = std::time::Instant::now() - MOVE_COALESCE_INTERVAL;
         let mut outgoing_overshoot: i32 = 0;
+        let mut pending_move: Option<(i32, i32)> = None;
+        let mut pending_scroll: Option<(i32, i32)> = None;
         loop {
-            let sleep_ms = if was_suppressed { 1 } else { 4 };
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            let wait_dur = if pending_move.is_some() {
+                MOVE_COALESCE_INTERVAL.saturating_sub(last_move_sent.elapsed())
+            } else {
+                Duration::from_millis(16)
+            };
+            if !wait_dur.is_zero() {
+                let _ = tokio::time::timeout(wait_dur, input_notify.notified()).await;
+            }
             if last_desync_check.elapsed() >= Duration::from_millis(250) {
                 last_desync_check = std::time::Instant::now();
                 if hook_bg.is_suppressed()
@@ -1457,15 +1498,17 @@ fn main() {
             let is_suppressed = hook_bg.is_suppressed();
             if is_suppressed && !was_suppressed {
                 outgoing_overshoot = 0;
+                pending_move = None;
+                pending_scroll = None;
                 park_cursor(center_x, center_y);
             } else if !is_suppressed && was_suppressed {
                 outgoing_overshoot = 0;
+                pending_move = None;
+                pending_scroll = None;
                 unpark_cursor();
             }
             was_suppressed = is_suppressed;
 
-            let mut pending_move: Option<(i32, i32)> = None;
-            let mut pending_scroll: Option<(i32, i32)> = None;
             while let Ok(ev) = cons.pop() {
                 match ev {
                     RawInputEvent::MouseMove { dx, dy, .. } if is_suppressed => {
@@ -1548,23 +1591,26 @@ fn main() {
                     }
                 }
             }
-            if let Some((dx, dy)) = pending_move.take() {
-                if dx != 0 || dy != 0 {
-                    node_bg
-                        .send_input_event(RawInputEvent::MouseMove {
-                            dx,
-                            dy,
-                            abs_x: 0,
-                            abs_y: 0,
-                        })
-                        .await;
-                }
-            }
             if let Some((dx, dy)) = pending_scroll.take() {
                 if dx != 0 || dy != 0 {
                     node_bg
                         .send_input_event(RawInputEvent::MouseScroll { dx, dy })
                         .await;
+                }
+            }
+            if last_move_sent.elapsed() >= MOVE_COALESCE_INTERVAL {
+                if let Some((dx, dy)) = pending_move.take() {
+                    if dx != 0 || dy != 0 {
+                        node_bg
+                            .send_input_event(RawInputEvent::MouseMove {
+                                dx,
+                                dy,
+                                abs_x: 0,
+                                abs_y: 0,
+                            })
+                            .await;
+                        last_move_sent = std::time::Instant::now();
+                    }
                 }
             }
         }

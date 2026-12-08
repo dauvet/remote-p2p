@@ -63,12 +63,75 @@ extern "C" {
     fn CFPreferencesAppSynchronize(application_id: CFStringRef) -> bool;
 }
 
+#[link(name = "objc", kind = "dylib")]
+extern "C" {
+    fn objc_getClass(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn objc_msgSend();
+}
+
+/// Calls `[[NSProcessInfo processInfo] beginActivityWithOptions:reason:]` with
+/// `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical` so macOS
+/// never puts the app into App Nap or throttles timers/network when running in the background.
+unsafe fn disable_macos_app_nap_runtime() {
+    let cls = objc_getClass(b"NSProcessInfo\0".as_ptr() as *const std::ffi::c_char);
+    if cls.is_null() {
+        return;
+    }
+    let sel_proc = sel_registerName(b"processInfo\0".as_ptr() as *const std::ffi::c_char);
+    let sel_begin =
+        sel_registerName(b"beginActivityWithOptions:reason:\0".as_ptr() as *const std::ffi::c_char);
+    let msg_0: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let proc_info = msg_0(cls, sel_proc);
+    if proc_info.is_null() {
+        return;
+    }
+    // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00FF_FFFF) | NSActivityLatencyCritical (0xFF00_0000_0000)
+    const ACTIVITY_OPTS: u64 = 0x00FF_FFFF | 0xFF00_0000_0000;
+    let reason = CFString::new("P2P Remote low-latency input streaming");
+    let msg_begin: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+        u64,
+        *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void = std::mem::transmute(objc_msgSend as *const ());
+    // Intentionally keep the returned activity token retained for the process lifetime.
+    let _token = msg_begin(
+        proc_info,
+        sel_begin,
+        ACTIVITY_OPTS,
+        reason.as_concrete_TypeRef() as *mut std::ffi::c_void,
+    );
+}
+
+/// Fast (~5us, zero child processes) query of `[[NSPasteboard generalPasteboard] changeCount]`.
+unsafe fn pasteboard_change_count() -> Option<isize> {
+    let cls = objc_getClass(b"NSPasteboard\0".as_ptr() as *const std::ffi::c_char);
+    if cls.is_null() {
+        return None;
+    }
+    let sel_general = sel_registerName(b"generalPasteboard\0".as_ptr() as *const std::ffi::c_char);
+    let sel_count = sel_registerName(b"changeCount\0".as_ptr() as *const std::ffi::c_char);
+    let msg_0: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let pb = msg_0(cls, sel_general);
+    if pb.is_null() {
+        return None;
+    }
+    let msg_count: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> isize =
+        std::mem::transmute(objc_msgSend as *const ());
+    Some(msg_count(pb, sel_count))
+}
+
 /// Allows macOS WindowServer to hide/park the cursor even when `p2pkm-ui` is not the frontmost app
 /// (e.g. when Chrome or another app is focused) and disables macOS App Nap so background event
-/// tap & watchdogs are never throttled.
+/// tap, timers & QUIC transport are never throttled.
 fn enable_background_cursor_control() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
+        disable_macos_app_nap_runtime();
+
         let cid = CGSMainConnectionID();
         let key = CFString::new("SetsCursorInBackground");
         let val = CFBoolean::true_value();
@@ -187,6 +250,7 @@ extern "C" fn event_tap_callback(
     }
 
     let mut pass_through_modifier_up = false;
+    let mut pushed = false;
     let suppressed = ctx.ctrl.is_suppressed();
     if let Ok(mut p) = ctx.prod.try_lock() {
         match event_type {
@@ -199,33 +263,41 @@ extern "C" fn event_tap_callback(
                     unsafe { CGEventGetIntegerValueField(event, EventField::MOUSE_EVENT_DELTA_Y) }
                         as i32;
                 let loc = unsafe { CGEventGetLocation(event) };
-                let _ = p.push(RawInputEvent::MouseMove {
-                    dx,
-                    dy,
-                    abs_x: loc.x as i32,
-                    abs_y: loc.y as i32,
-                });
+                pushed = p
+                    .push(RawInputEvent::MouseMove {
+                        dx,
+                        dy,
+                        abs_x: loc.x as i32,
+                        abs_y: loc.y as i32,
+                    })
+                    .is_ok();
             }
             // LeftMouseDown (1), LeftMouseUp (2)
             1 | 2 => {
-                let _ = p.push(RawInputEvent::MouseButton {
-                    button: MouseButton::Left,
-                    pressed: event_type == 1,
-                });
+                pushed = p
+                    .push(RawInputEvent::MouseButton {
+                        button: MouseButton::Left,
+                        pressed: event_type == 1,
+                    })
+                    .is_ok();
             }
             // RightMouseDown (3), RightMouseUp (4)
             3 | 4 => {
-                let _ = p.push(RawInputEvent::MouseButton {
-                    button: MouseButton::Right,
-                    pressed: event_type == 3,
-                });
+                pushed = p
+                    .push(RawInputEvent::MouseButton {
+                        button: MouseButton::Right,
+                        pressed: event_type == 3,
+                    })
+                    .is_ok();
             }
             // OtherMouseDown (25), OtherMouseUp (26)
             25 | 26 => {
-                let _ = p.push(RawInputEvent::MouseButton {
-                    button: MouseButton::Middle,
-                    pressed: event_type == 25,
-                });
+                pushed = p
+                    .push(RawInputEvent::MouseButton {
+                        button: MouseButton::Middle,
+                        pressed: event_type == 25,
+                    })
+                    .is_ok();
             }
             // ScrollWheel (22)
             22 if suppressed => {
@@ -277,7 +349,7 @@ extern "C" fn event_tap_callback(
                     (lx.saturating_mul(120), ly.saturating_mul(120))
                 };
                 if dx != 0 || dy != 0 {
-                    let _ = p.push(RawInputEvent::MouseScroll { dx, dy });
+                    pushed = p.push(RawInputEvent::MouseScroll { dx, dy }).is_ok();
                 }
             }
             // KeyDown (10), KeyUp (11)
@@ -286,10 +358,12 @@ extern "C" fn event_tap_callback(
                     CGEventGetIntegerValueField(event, EventField::KEYBOARD_EVENT_KEYCODE)
                 } as u16;
                 if let Some(hid) = mac_keycode_to_hid(kc) {
-                    let _ = p.push(RawInputEvent::Key {
-                        hid_usage: hid,
-                        pressed: event_type == 10,
-                    });
+                    pushed = p
+                        .push(RawInputEvent::Key {
+                            hid_usage: hid,
+                            pressed: event_type == 10,
+                        })
+                        .is_ok();
                 }
             }
             // FlagsChanged (12) — Shift, Control, Option, Command, CapsLock
@@ -307,10 +381,12 @@ extern "C" fn event_tap_callback(
                     _ => None,
                 };
                 if let (Some(hid), Some(pressed)) = (mac_keycode_to_hid(kc), pressed_opt) {
-                    let _ = p.push(RawInputEvent::Key {
-                        hid_usage: hid,
-                        pressed,
-                    });
+                    pushed = p
+                        .push(RawInputEvent::Key {
+                            hid_usage: hid,
+                            pressed,
+                        })
+                        .is_ok();
                     if !pressed {
                         pass_through_modifier_up = true;
                     }
@@ -318,6 +394,9 @@ extern "C" fn event_tap_callback(
             }
             _ => {}
         }
+    }
+    if pushed {
+        ctx.ctrl.notify_input();
     }
 
     // Returning NULL at the C ABI level guarantees CoreGraphics swallows the event
@@ -863,11 +942,18 @@ impl MacClipboardProvider {
         Arc::new(Self)
     }
 
-    /// Lightweight 250ms polling loop for macOS clipboard changes (Files or Text).
+    /// Zero-overhead clipboard watcher: polls `NSPasteboard.changeCount` in-process (~5us)
+    /// and only invokes `osascript`/`pbpaste` when the clipboard actually changes.
     pub fn run_listener<F: Fn(ClipboardContent) + Send + 'static>(on_change: F) {
+        let mut last_count: Option<isize> = unsafe { pasteboard_change_count() };
         let mut last: Option<ClipboardContent> = None;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let cur_count = unsafe { pasteboard_change_count() };
+            if cur_count.is_some() && cur_count == last_count {
+                continue;
+            }
+            last_count = cur_count;
             let current = if let Some(files) = Self.get_files() {
                 Some(ClipboardContent::Files(files))
             } else {

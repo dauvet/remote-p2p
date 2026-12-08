@@ -55,6 +55,9 @@ pub struct HookControl {
     pub suppress_local: AtomicBool,
     /// True when emergency panic hotkey was triggered.
     pub panic_triggered: AtomicBool,
+    /// Lock-free optional callback invoked by OS hooks to wake the async input loop immediately
+    /// without waiting for OS timer coalescing / App Nap sleep intervals.
+    waker: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl HookControl {
@@ -62,7 +65,19 @@ impl HookControl {
         Arc::new(Self {
             suppress_local: AtomicBool::new(false),
             panic_triggered: AtomicBool::new(false),
+            waker: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn set_waker<F: Fn() + Send + Sync + 'static>(&self, f: F) {
+        let _ = self.waker.set(Box::new(f));
+    }
+
+    #[inline(always)]
+    pub fn notify_input(&self) {
+        if let Some(f) = self.waker.get() {
+            f();
+        }
     }
 
     #[inline(always)]

@@ -73,6 +73,35 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn default_path() -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let candidate = dir.join("config.json");
+                    // Use the executable's directory whenever it is writable (portable / USB / SYSTEM service)
+                    // so all settings & logs live together in one self-contained folder.
+                    let writable = if candidate.exists() {
+                        std::fs::OpenOptions::new().append(true).open(&candidate).is_ok()
+                    } else {
+                        let probe = dir.join(".p2premote_write_probe");
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&probe)
+                        {
+                            Ok(_) => {
+                                let _ = std::fs::remove_file(&probe);
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    };
+                    if writable {
+                        return candidate;
+                    }
+                }
+            }
+        }
         if let Ok(appdata) = std::env::var("APPDATA") {
             return PathBuf::from(appdata).join("p2pkm").join("config.json");
         }
