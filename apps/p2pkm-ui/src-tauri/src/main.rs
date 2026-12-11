@@ -10,7 +10,9 @@ use p2pkm_hal::{ClipboardContent, ClipboardProvider, HookControl, InputInjector,
 use p2pkm_net::{FocusState, MdnsDiscovery, MeshNode};
 use p2pkm_proto::{OsKind, PeerId, ScreenEdge};
 use rtrb::RingBuffer;
-use serde::{Deserialize, Serialize};
+#[cfg(target_os = "windows")]
+use serde::Deserialize;
+use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};

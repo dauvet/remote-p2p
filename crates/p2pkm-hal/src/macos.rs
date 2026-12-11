@@ -87,8 +87,15 @@ unsafe fn disable_macos_app_nap_runtime() {
     if proc_info.is_null() {
         return;
     }
-    // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00FF_FFFF) | NSActivityLatencyCritical (0xFF00_0000_0000)
-    const ACTIVITY_OPTS: u64 = 0x00FF_FFFF | 0xFF00_0000_0000;
+    // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00EF_FFFF)
+    // | NSActivityLatencyCritical (0x00FF_0000_0000, i.e. 0xFF00000000ULL).
+    // Note: 0xFF00_0000_0000 (10 zeros) is invalid on macOS and throws NSInvalidArgumentException.
+    const NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED: u64 = 1 << 20;
+    const NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 =
+        0x00FF_FFFF & !NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED;
+    const NS_ACTIVITY_LATENCY_CRITICAL: u64 = 0x00FF_0000_0000;
+    const ACTIVITY_OPTS: u64 =
+        NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP | NS_ACTIVITY_LATENCY_CRITICAL;
     let reason = CFString::new("P2P Remote low-latency input streaming");
     let msg_begin: unsafe extern "C" fn(
         *mut std::ffi::c_void,
@@ -96,13 +103,17 @@ unsafe fn disable_macos_app_nap_runtime() {
         u64,
         *mut std::ffi::c_void,
     ) -> *mut std::ffi::c_void = std::mem::transmute(objc_msgSend as *const ());
-    // Intentionally keep the returned activity token retained for the process lifetime.
-    let _token = msg_begin(
+    // Intentionally retain the returned activity token for the process lifetime.
+    let token = msg_begin(
         proc_info,
         sel_begin,
         ACTIVITY_OPTS,
         reason.as_concrete_TypeRef() as *mut std::ffi::c_void,
     );
+    if !token.is_null() {
+        let sel_retain = sel_registerName(b"retain\0".as_ptr() as *const std::ffi::c_char);
+        let _ = msg_0(token, sel_retain);
+    }
 }
 
 /// Fast (~5us, zero child processes) query of `[[NSPasteboard generalPasteboard] changeCount]`.
