@@ -14,7 +14,7 @@ echo "  P2P Remote - Clean & Build macOS App Bundle"
 echo "=================================================="
 
 echo ""
-echo "[1/5] Checking and uninstalling background services (LaunchAgents/LaunchDaemons)..."
+echo "[1/6] Checking and uninstalling background services (LaunchAgents/LaunchDaemons)..."
 shopt -s nullglob
 FOUND_SVC=0
 for plist in \
@@ -46,7 +46,7 @@ if [ "$FOUND_SVC" -eq 0 ]; then
 fi
 
 echo ""
-echo "[2/5] Checking and stopping running app / daemon processes..."
+echo "[2/6] Checking and stopping running app / daemon processes..."
 for app_title in "P2P Remote" "Remote P2P"; do
   if pgrep -f "$app_title.app" >/dev/null 2>&1; then
     echo "  - Quitting $app_title..."
@@ -63,7 +63,7 @@ for proc in p2premote-ui p2premote-daemon p2pkm-ui p2pkm-daemon; do
 done
 
 echo ""
-echo "[3/5] Building release binary (p2premote-ui)..."
+echo "[3/6] Building release binary (p2premote-ui)..."
 cargo build --release --manifest-path "$ROOT_DIR/apps/p2pkm-ui/src-tauri/Cargo.toml"
 
 if [ ! -f "$BIN_PATH" ]; then
@@ -72,7 +72,7 @@ if [ ! -f "$BIN_PATH" ]; then
 fi
 
 echo ""
-echo "[4/5] Packaging $APP_NAME into $OUT_DIR..."
+echo "[4/6] Packaging $APP_NAME into $OUT_DIR..."
 mkdir -p "$OUT_DIR"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -118,8 +118,12 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 EOF
 
 echo ""
-echo "[5/5] Ad-hoc signing $APP_NAME..."
+echo "[5/6] Ad-hoc signing $APP_NAME..."
 codesign --force --deep --sign - "$APP_DIR" || true
+
+echo ""
+echo "[6/6] Resetting macOS Accessibility permission (TCC) for com.p2premote.app..."
+tccutil reset Accessibility com.p2premote.app || true
 
 echo ""
 echo "=================================================="
