@@ -4,7 +4,9 @@ use p2pkm_engine::{
     KeyMapMode, PeerDisplayNode, DEFAULT_OVERSHOOT_PX, FILE_CHUNK_SIZE,
 };
 use p2pkm_hal::{ClipboardProvider, HookControl, InputInjector, RawInputEvent};
-use p2pkm_proto::{OsKind, Packet, PeerId, RemoteDisplayRect, ScreenEdge};
+use p2pkm_proto::{
+    OsKind, Packet, PeerId, RemoteDisplayRect, ScreenEdge, MAX_CLIPBOARD_TEXT_BYTES,
+};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -616,7 +618,16 @@ impl MeshNode {
         };
         let sessions: Vec<PeerSession> = self.peers.read().await.values().cloned().collect();
         for sess in sessions {
-            let _ = send_reliable(&sess.conn, &pkt).await;
+            if let Err(e) =
+                send_reliable_with_timeout(&sess.conn, &pkt, Duration::from_secs(5)).await
+            {
+                warn!(
+                    hostname = %sess.hostname,
+                    bytes = text.len(),
+                    ?e,
+                    "Failed to send clipboard text to peer"
+                );
+            }
         }
     }
 
@@ -953,14 +964,22 @@ impl MeshNode {
         });
 
         // Reliable uni-stream loop (Focus, Keys, Buttons, Scroll, Clipboard)
+        const MAX_UNI_PACKET_BYTES: usize = MAX_CLIPBOARD_TEXT_BYTES + 1024;
         let me_stream = Arc::clone(self);
         let conn_stream = conn.clone();
         tokio::spawn(async move {
             while let Ok(mut recv) = conn_stream.accept_uni().await {
-                if let Ok(bytes) = recv.read_to_end(1024 * 1024).await {
-                    if let Ok(pkt) = Packet::decode(&bytes) {
-                        me_stream.handle_packet(remote_id, &conn_stream, pkt).await;
-                    }
+                match recv.read_to_end(MAX_UNI_PACKET_BYTES).await {
+                    Ok(bytes) => match Packet::decode(&bytes) {
+                        Ok(pkt) => me_stream.handle_packet(remote_id, &conn_stream, pkt).await,
+                        Err(e) => warn!(
+                            ?remote_id,
+                            bytes = bytes.len(),
+                            ?e,
+                            "Failed to decode reliable uni-stream packet"
+                        ),
+                    },
+                    Err(e) => warn!(?remote_id, ?e, "Failed to read reliable uni-stream packet"),
                 }
             }
             debug!(?remote_id, "Peer stream loop closed");
@@ -1515,8 +1534,16 @@ fn collect_files_recursive(
 }
 
 async fn send_reliable(conn: &Connection, pkt: &Packet) -> Result<(), NetError> {
+    send_reliable_with_timeout(conn, pkt, Duration::from_millis(400)).await
+}
+
+async fn send_reliable_with_timeout(
+    conn: &Connection,
+    pkt: &Packet,
+    timeout: Duration,
+) -> Result<(), NetError> {
     let bytes = pkt.to_bytes();
-    tokio::time::timeout(Duration::from_millis(400), async {
+    tokio::time::timeout(timeout, async {
         let mut send = conn
             .open_uni()
             .await

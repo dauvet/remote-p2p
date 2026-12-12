@@ -1079,13 +1079,24 @@ impl WinClipboardProvider {
 impl ClipboardProvider for WinClipboardProvider {
     fn get_text(&self) -> Option<String> {
         unsafe {
-            if OpenClipboard(None).is_err() {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+                return None;
+            }
+            if let Err(e) = OpenClipboard(None) {
+                tracing::warn!(?e, "WinClipboardProvider::get_text OpenClipboard failed");
                 return None;
             }
             let result = (|| {
-                let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+                let handle = match GetClipboardData(CF_UNICODETEXT) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!(?e, "WinClipboardProvider::get_text GetClipboardData failed");
+                        return None;
+                    }
+                };
                 let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
                 if ptr.is_null() {
+                    tracing::warn!("WinClipboardProvider::get_text GlobalLock returned null");
                     return None;
                 }
                 let mut len = 0usize;
@@ -1093,7 +1104,13 @@ impl ClipboardProvider for WinClipboardProvider {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);
-                let s = String::from_utf16(slice).ok();
+                let s = match String::from_utf16(slice) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        tracing::warn!(?e, utf16_len = len, "WinClipboardProvider::get_text invalid UTF-16");
+                        None
+                    }
+                };
                 let _ = GlobalUnlock(HGLOBAL(handle.0));
                 s
             })();
@@ -1106,16 +1123,41 @@ impl ClipboardProvider for WinClipboardProvider {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes_len = wide.len() * std::mem::size_of::<u16>();
         unsafe {
-            if OpenClipboard(None).is_err() {
+            if let Err(e) = OpenClipboard(None) {
+                tracing::warn!(
+                    ?e,
+                    bytes = text.len(),
+                    "WinClipboardProvider::set_text OpenClipboard failed"
+                );
                 return;
             }
             let _ = EmptyClipboard();
-            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes_len) {
-                let ptr = GlobalLock(hmem) as *mut u16;
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                    let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0));
+            match GlobalAlloc(GMEM_MOVEABLE, bytes_len) {
+                Ok(hmem) => {
+                    let ptr = GlobalLock(hmem) as *mut u16;
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                        let _ = GlobalUnlock(hmem);
+                        if let Err(e) = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)) {
+                            tracing::warn!(
+                                ?e,
+                                bytes = text.len(),
+                                "WinClipboardProvider::set_text SetClipboardData failed"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            bytes = text.len(),
+                            "WinClipboardProvider::set_text GlobalLock returned null"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        ?e,
+                        bytes = text.len(),
+                        "WinClipboardProvider::set_text GlobalAlloc failed"
+                    );
                 }
             }
             let _ = CloseClipboard();

@@ -982,24 +982,77 @@ impl MacClipboardProvider {
 
 impl ClipboardProvider for MacClipboardProvider {
     fn get_text(&self) -> Option<String> {
-        let out = std::process::Command::new("pbpaste").output().ok()?;
-        if out.status.success() {
-            String::from_utf8(out.stdout).ok()
-        } else {
-            None
+        let out = match std::process::Command::new("pbpaste")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(?e, "MacClipboardProvider::get_text failed to spawn pbpaste");
+                return None;
+            }
+        };
+        if !out.status.success() {
+            tracing::warn!(
+                status = ?out.status,
+                stderr = %String::from_utf8_lossy(&out.stderr),
+                "MacClipboardProvider::get_text pbpaste exited with error"
+            );
+            return None;
+        }
+        match String::from_utf8(out.stdout) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(?e, "MacClipboardProvider::get_text invalid UTF-8 from pbpaste");
+                None
+            }
         }
     }
 
     fn set_text(&self, text: &str) {
         use std::io::Write;
-        if let Ok(mut child) = std::process::Command::new("pbcopy")
+        match std::process::Command::new("pbcopy")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
             .stdin(std::process::Stdio::piped())
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    if let Err(e) = stdin.write_all(text.as_bytes()) {
+                        tracing::warn!(
+                            bytes = text.len(),
+                            ?e,
+                            "MacClipboardProvider::set_text failed writing to pbcopy stdin"
+                        );
+                    }
+                }
+                match child.wait() {
+                    Ok(status) if !status.success() => {
+                        tracing::warn!(
+                            ?status,
+                            bytes = text.len(),
+                            "MacClipboardProvider::set_text pbcopy exited with error"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            ?e,
+                            bytes = text.len(),
+                            "MacClipboardProvider::set_text failed waiting for pbcopy"
+                        );
+                    }
+                    _ => {}
+                }
             }
-            let _ = child.wait();
+            Err(e) => {
+                tracing::warn!(
+                    ?e,
+                    bytes = text.len(),
+                    "MacClipboardProvider::set_text failed to spawn pbcopy"
+                );
+            }
         }
     }
 

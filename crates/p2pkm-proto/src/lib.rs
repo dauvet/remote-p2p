@@ -4,6 +4,7 @@ use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const MAGIC_BYTE: u8 = 0xA5;
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 /// 16-byte Peer identifier (UUID v4 bytes).
 pub type PeerId = [u8; 16];
@@ -318,9 +319,12 @@ impl Packet {
                 buf.put_u8(MsgType::ClipboardText as u8);
                 buf.put_u32(*seq);
                 let bytes = text.as_bytes();
-                let len = bytes.len().min(1024 * 1024) as u32;
-                buf.put_u32(len);
-                buf.put_slice(&bytes[..len as usize]);
+                let mut len = bytes.len().min(MAX_CLIPBOARD_TEXT_BYTES);
+                while len > 0 && !text.is_char_boundary(len) {
+                    len -= 1;
+                }
+                buf.put_u32(len as u32);
+                buf.put_slice(&bytes[..len]);
             }
             Packet::ClipboardFilesStaged { seq, root_names } => {
                 buf.put_u8(MsgType::ClipboardFilesStaged as u8);
@@ -656,5 +660,25 @@ mod tests {
             Packet::decode(&[MAGIC_BYTE, PROTOCOL_VERSION, 0xFE]),
             Err(ProtoError::UnknownMsgType(0xFE))
         );
+    }
+
+    #[test]
+    fn clipboard_text_truncates_on_utf8_boundary() {
+        // Fill just past MAX_CLIPBOARD_TEXT_BYTES with 3-byte UTF-8 characters ('ệ' = 3 bytes)
+        let prefix = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES - 1);
+        let text = format!("{prefix}ệ");
+        assert!(text.len() > MAX_CLIPBOARD_TEXT_BYTES);
+
+        let encoded = Packet::ClipboardText { seq: 7, text }.to_bytes();
+        assert!(encoded.len() <= MAX_CLIPBOARD_TEXT_BYTES + 11);
+
+        let decoded = Packet::decode(&encoded).expect("truncated UTF-8 must still decode");
+        match decoded {
+            Packet::ClipboardText { seq, text } => {
+                assert_eq!(seq, 7);
+                assert_eq!(text.len(), MAX_CLIPBOARD_TEXT_BYTES - 1);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
     }
 }
