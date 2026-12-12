@@ -1177,7 +1177,7 @@ for (var i = 0; i < paths.length; i++) {{
   arr.addObject($.NSURL.fileURLWithPath(paths[i]));
 }}
 var ok = pb.writeObjects(arr);
-if (!ok) { throw new Error("NSPasteboard.writeObjects returned false"); }"#,
+if (!ok) {{ throw new Error("NSPasteboard.writeObjects returned false"); }}"#,
             arr_items.join(", ")
         );
         match std::process::Command::new("osascript")
