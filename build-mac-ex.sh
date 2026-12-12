@@ -8,6 +8,14 @@ APP_NAME="P2P Remote.app"
 OUT_DIR="$ROOT_DIR/mac"
 APP_DIR="$OUT_DIR/$APP_NAME"
 BIN_PATH="$ROOT_DIR/apps/p2pkm-ui/src-tauri/target/release/p2premote-ui"
+SIGN_IDENTITY="${SIGN_IDENTITY:-P2P Remote Local Dev}"
+FORCE_RESET_TCC=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --reset-tcc) FORCE_RESET_TCC=1 ;;
+  esac
+done
 
 echo "=================================================="
 echo "  P2P Remote - Clean & Build macOS App Bundle"
@@ -118,12 +126,116 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 EOF
 
 echo ""
-echo "[5/6] Ad-hoc signing $APP_NAME..."
-codesign --force --deep --sign - "$APP_DIR" || true
+echo "[5/6] Code signing $APP_NAME with persistent Keychain certificate ($SIGN_IDENTITY)..."
+LOGIN_KEYCHAIN="$(security login-keychain 2>/dev/null | sed 's/^[[:space:]]*"//;s/"[[:space:]]*$//' || true)"
+if [ -z "$LOGIN_KEYCHAIN" ]; then
+  LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+fi
+
+CERT_CREATED=0
+USED_PERSISTENT_SIGN=0
+
+if ! security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$SIGN_IDENTITY\""; then
+  echo "  - Certificate '$SIGN_IDENTITY' not found in login keychain. Creating self-signed Code Signing cert (one-time setup)..."
+  TMP_CERT_DIR="$(mktemp -d)"
+  OPENSSL_BIN="/usr/bin/openssl"
+  if [ ! -x "$OPENSSL_BIN" ]; then
+    OPENSSL_BIN="openssl"
+  fi
+  cat > "$TMP_CERT_DIR/cert.cnf" << EOF
+[req]
+distinguished_name = req_dn
+x509_extensions = codesign_ext
+prompt = no
+
+[req_dn]
+CN = $SIGN_IDENTITY
+
+[codesign_ext]
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+basicConstraints = critical, CA:false
+EOF
+  P12_PASS="p2premote-local-sign"
+  if "$OPENSSL_BIN" req -x509 -newkey rsa:2048 -nodes \
+      -keyout "$TMP_CERT_DIR/key.pem" \
+      -out "$TMP_CERT_DIR/cert.pem" \
+      -days 3650 \
+      -config "$TMP_CERT_DIR/cert.cnf" >/dev/null 2>&1 \
+    && "$OPENSSL_BIN" pkcs12 -export \
+      -inkey "$TMP_CERT_DIR/key.pem" \
+      -in "$TMP_CERT_DIR/cert.pem" \
+      -out "$TMP_CERT_DIR/cert.p12" \
+      -passout "pass:$P12_PASS" >/dev/null 2>&1; then
+    if security import "$TMP_CERT_DIR/cert.p12" -k "$LOGIN_KEYCHAIN" -P "$P12_PASS" \
+        -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1; then
+      echo "  - Imported '$SIGN_IDENTITY' into $LOGIN_KEYCHAIN"
+      echo "  - Trusting '$SIGN_IDENTITY' for Code Signing (macOS may prompt for Touch ID / password once)..."
+      security add-trusted-cert -r trustRoot -p codeSign -k "$LOGIN_KEYCHAIN" "$TMP_CERT_DIR/cert.pem" || true
+      CERT_CREATED=1
+    else
+      echo "  - [WARN] Failed to import certificate into Keychain."
+    fi
+  else
+    echo "  - [WARN] Failed to generate self-signed certificate via openssl."
+  fi
+  rm -rf "$TMP_CERT_DIR"
+fi
+
+if security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$SIGN_IDENTITY\""; then
+  if codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"; then
+    USED_PERSISTENT_SIGN=1
+    echo "  - Signed $APP_NAME with '$SIGN_IDENTITY' (macOS TCC permissions will persist across rebuilds)."
+  fi
+fi
+
+if [ "$USED_PERSISTENT_SIGN" -eq 0 ]; then
+  echo "  - [WARN] Falling back to ad-hoc signing (-). macOS will require re-granting permissions after rebuild."
+  codesign --force --deep --sign - "$APP_DIR" || true
+fi
 
 echo ""
-echo "[6/6] Resetting macOS Accessibility permission (TCC) for com.p2premote.app..."
-tccutil reset Accessibility com.p2premote.app || true
+if [ "$FORCE_RESET_TCC" -eq 1 ] || [ "$CERT_CREATED" -eq 1 ] || [ "$USED_PERSISTENT_SIGN" -eq 0 ]; then
+  echo "[6/6] Removing old P2P Remote entries from macOS Privacy & Security (TCC)..."
+  TCC_SERVICES=(
+    "Accessibility"
+    "ScreenCapture"
+    "ListenEvent"
+    "PostEvent"
+  )
+  TCC_BUNDLE_IDS=(
+    "com.p2premote.app"
+    "com.p2pkm.app"
+    "com.p2pkm.ui"
+    "com.remotep2p.app"
+  )
+
+  for svc in "${TCC_SERVICES[@]}"; do
+    for bid in "${TCC_BUNDLE_IDS[@]}"; do
+      if tccutil reset "$svc" "$bid" >/dev/null 2>&1; then
+        if [ "$bid" = "com.p2premote.app" ]; then
+          echo "  - Removed $bid from $svc"
+        fi
+      elif sudo tccutil reset "$svc" "$bid" >/dev/null 2>&1; then
+        if [ "$bid" = "com.p2premote.app" ]; then
+          echo "  - Removed $bid from $svc (via sudo)"
+        fi
+      else
+        if [ "$bid" = "com.p2premote.app" ]; then
+          echo "  - [WARN] Could not reset $svc for $bid (may not exist or requires manual removal)"
+        fi
+      fi
+    done
+  done
+else
+  echo "[6/6] Preserving existing macOS Privacy & Security permissions (signed with persistent cert '$SIGN_IDENTITY')."
+  echo "  - (Run './build-mac-ex.sh --reset-tcc' if you ever want to force-clear TCC permissions.)"
+fi
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$LSREGISTER" ]; then
+  "$LSREGISTER" -f "$APP_DIR" >/dev/null 2>&1 || true
+fi
 
 echo ""
 echo "=================================================="
