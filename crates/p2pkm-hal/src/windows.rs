@@ -1076,14 +1076,30 @@ impl WinClipboardProvider {
     }
 }
 
+fn open_clipboard_with_retry() -> Result<(), windows::core::Error> {
+    let mut last_err = None;
+    for attempt in 0..10 {
+        match unsafe { OpenClipboard(None) } {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
 impl ClipboardProvider for WinClipboardProvider {
     fn get_text(&self) -> Option<String> {
         unsafe {
             if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
                 return None;
             }
-            if let Err(e) = OpenClipboard(None) {
-                tracing::warn!(?e, "WinClipboardProvider::get_text OpenClipboard failed");
+            if let Err(e) = open_clipboard_with_retry() {
+                tracing::warn!(?e, "WinClipboardProvider::get_text OpenClipboard failed after retries");
                 return None;
             }
             let result = (|| {
@@ -1123,11 +1139,11 @@ impl ClipboardProvider for WinClipboardProvider {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes_len = wide.len() * std::mem::size_of::<u16>();
         unsafe {
-            if let Err(e) = OpenClipboard(None) {
+            if let Err(e) = open_clipboard_with_retry() {
                 tracing::warn!(
                     ?e,
                     bytes = text.len(),
-                    "WinClipboardProvider::set_text OpenClipboard failed"
+                    "WinClipboardProvider::set_text OpenClipboard failed after retries"
                 );
                 return;
             }
@@ -1166,11 +1182,21 @@ impl ClipboardProvider for WinClipboardProvider {
 
     fn get_files(&self) -> Option<Vec<PathBuf>> {
         unsafe {
-            if OpenClipboard(None).is_err() {
+            if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+                return None;
+            }
+            if let Err(e) = open_clipboard_with_retry() {
+                tracing::warn!(?e, "WinClipboardProvider::get_files OpenClipboard failed after retries");
                 return None;
             }
             let result = (|| {
-                let handle = GetClipboardData(CF_HDROP).ok()?;
+                let handle = match GetClipboardData(CF_HDROP) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!(?e, "WinClipboardProvider::get_files GetClipboardData failed");
+                        return None;
+                    }
+                };
                 let hdrop = HDROP(handle.0);
                 let count = DragQueryFileW(hdrop, u32::MAX, None);
                 if count == 0 {
@@ -1214,27 +1240,52 @@ impl ClipboardProvider for WinClipboardProvider {
         let total_bytes = header_size + wide_paths.len() * std::mem::size_of::<u16>();
 
         unsafe {
-            if OpenClipboard(None).is_err() {
+            if let Err(e) = open_clipboard_with_retry() {
+                tracing::warn!(
+                    ?e,
+                    count = paths.len(),
+                    "WinClipboardProvider::set_files OpenClipboard failed after retries"
+                );
                 return;
             }
             let _ = EmptyClipboard();
-            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
-                let ptr = GlobalLock(hmem) as *mut u8;
-                if !ptr.is_null() {
-                    let df = DROPFILES {
-                        pFiles: header_size as u32,
-                        pt: POINT { x: 0, y: 0 },
-                        fNC: BOOL(0),
-                        fWide: BOOL(1),
-                    };
-                    std::ptr::write(ptr as *mut DROPFILES, df);
-                    std::ptr::copy_nonoverlapping(
-                        wide_paths.as_ptr() as *const u8,
-                        ptr.add(header_size),
-                        wide_paths.len() * std::mem::size_of::<u16>(),
+            match GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
+                Ok(hmem) => {
+                    let ptr = GlobalLock(hmem) as *mut u8;
+                    if !ptr.is_null() {
+                        let df = DROPFILES {
+                            pFiles: header_size as u32,
+                            pt: POINT { x: 0, y: 0 },
+                            fNC: BOOL(0),
+                            fWide: BOOL(1),
+                        };
+                        std::ptr::write(ptr as *mut DROPFILES, df);
+                        std::ptr::copy_nonoverlapping(
+                            wide_paths.as_ptr() as *const u8,
+                            ptr.add(header_size),
+                            wide_paths.len() * std::mem::size_of::<u16>(),
+                        );
+                        let _ = GlobalUnlock(hmem);
+                        if let Err(e) = SetClipboardData(CF_HDROP, HANDLE(hmem.0)) {
+                            tracing::warn!(
+                                ?e,
+                                count = paths.len(),
+                                "WinClipboardProvider::set_files SetClipboardData failed"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            count = paths.len(),
+                            "WinClipboardProvider::set_files GlobalLock returned null"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        ?e,
+                        count = paths.len(),
+                        "WinClipboardProvider::set_files GlobalAlloc failed"
                     );
-                    let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(CF_HDROP, HANDLE(hmem.0));
                 }
             }
             let _ = CloseClipboard();

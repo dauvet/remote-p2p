@@ -971,7 +971,7 @@ impl MacClipboardProvider {
                 Self.get_text().map(ClipboardContent::Text)
             };
             if let Some(item) = current {
-                if last.as_ref() != Some(&item) {
+                if cur_count.is_some() || last.as_ref() != Some(&item) {
                     last = Some(item.clone());
                     on_change(item);
                 }
@@ -1060,32 +1060,55 @@ impl ClipboardProvider for MacClipboardProvider {
         let script = r#"ObjC.import("Foundation");
 ObjC.import("AppKit");
 var pb = $.NSPasteboard.generalPasteboard;
-var plist = pb.propertyListForType("NSFilenamesPboardType");
-if (plist && plist.count > 0) {
-  var out = [];
-  for (var i = 0; i < plist.count; i++) {
-    out.push(ObjC.unwrap(plist.objectAtIndex(i)));
-  }
-  out.join("\n");
-} else {
-  var urls = pb.readObjectsForClassesOptions($([$.NSURL]), $());
-  if (!urls || urls.count === 0) { ""; } else {
-    var out = [];
-    for (var i = 0; i < urls.count; i++) {
-      var u = urls.objectAtIndex(i);
-      if (u.isFileURL) out.push(ObjC.unwrap(u.path));
+var out = [];
+var opts = $({ NSPasteboardURLReadingFileURLsOnlyKey: true });
+var urls = pb.readObjectsForClassesOptions($([$.NSURL]), opts);
+if (urls && urls.count > 0) {
+  for (var i = 0; i < urls.count; i++) {
+    var u = urls.objectAtIndex(i);
+    if (u.isFileURL) {
+      var fp = u.filePathURL;
+      var p = fp ? fp.path : u.path;
+      if (p) out.push(ObjC.unwrap(p));
     }
-    out.join("\n");
   }
-}"#;
-        let out = std::process::Command::new("osascript")
+}
+if (out.length === 0) {
+  var plist = pb.propertyListForType("NSFilenamesPboardType");
+  if (plist && plist.count > 0) {
+    for (var i = 0; i < plist.count; i++) {
+      out.push(ObjC.unwrap(plist.objectAtIndex(i)));
+    }
+  }
+}
+out.join("\n");"#;
+        let out = match std::process::Command::new("osascript")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
             .args(["-l", "JavaScript", "-e", script])
             .output()
-            .ok()?;
+        {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(?e, "MacClipboardProvider::get_files failed to spawn osascript");
+                return None;
+            }
+        };
         if !out.status.success() {
+            tracing::warn!(
+                status = ?out.status,
+                stderr = %String::from_utf8_lossy(&out.stderr),
+                "MacClipboardProvider::get_files osascript exited with error"
+            );
             return None;
         }
-        let s = String::from_utf8(out.stdout).ok()?;
+        let s = match String::from_utf8(out.stdout) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(?e, "MacClipboardProvider::get_files invalid UTF-8 from osascript");
+                return None;
+            }
+        };
         let paths: Vec<std::path::PathBuf> = s
             .lines()
             .map(str::trim)
@@ -1106,14 +1129,14 @@ if (plist && plist.count > 0) {
         let arr_items: Vec<String> = paths
             .iter()
             .map(|p| {
-                let escaped = p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+                let escaped = p
+                    .to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n");
                 format!("\"{escaped}\"")
             })
             .collect();
-        let first_escaped = paths[0]
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
         let script = format!(
             r#"ObjC.import("Foundation");
 ObjC.import("AppKit");
@@ -1124,22 +1147,26 @@ var paths = [{}];
 for (var i = 0; i < paths.length; i++) {{
   arr.addObject($.NSURL.fileURLWithPath(paths[i]));
 }}
-pb.writeObjects(arr);
-pb.setPropertyListForType($([{}]), "NSFilenamesPboardType");
-pb.setStringForType($.NSURL.fileURLWithPath("{}").absoluteString, "public.file-url");"#,
-            arr_items.join(", "),
-            arr_items.join(", "),
-            first_escaped
+pb.writeObjects(arr);"#,
+            arr_items.join(", ")
         );
-        let res = std::process::Command::new("osascript")
+        match std::process::Command::new("osascript")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
             .args(["-l", "JavaScript", "-e", &script])
-            .output();
-        if let Ok(out) = res {
-            if !out.status.success() {
-                tracing::warn!(
-                    stderr = %String::from_utf8_lossy(&out.stderr),
-                    "MacClipboardProvider::set_files osascript failed"
-                );
+            .output()
+        {
+            Ok(out) => {
+                if !out.status.success() {
+                    tracing::warn!(
+                        status = ?out.status,
+                        stderr = %String::from_utf8_lossy(&out.stderr),
+                        "MacClipboardProvider::set_files osascript failed"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(?e, "MacClipboardProvider::set_files failed to spawn osascript");
             }
         }
     }

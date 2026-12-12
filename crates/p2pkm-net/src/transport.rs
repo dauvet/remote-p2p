@@ -634,24 +634,35 @@ impl MeshNode {
     pub fn staging_dir() -> std::path::PathBuf {
         #[cfg(target_os = "windows")]
         {
+            // Avoid C:\Windows\Temp when running as LocalSystem service (unreadable by Explorer).
+            // C:\Users\Public\P2P_Drop is readable and writable by both LocalSystem and normal users.
+            if let Ok(public_dir) = std::env::var("PUBLIC") {
+                return std::path::PathBuf::from(public_dir).join("P2P_Drop");
+            }
+            if let Ok(progdata) = std::env::var("PROGRAMDATA") {
+                return std::path::PathBuf::from(progdata).join("p2premote").join("drop");
+            }
             std::env::temp_dir().join("p2pkm_drop")
         }
         #[cfg(not(target_os = "windows"))]
         {
-            if let Ok(home) = std::env::var("HOME") {
-                std::path::PathBuf::from(home).join("Downloads").join("P2P_Drop")
-            } else {
-                std::env::temp_dir().join("p2pkm_drop")
-            }
+            // Use $TMPDIR/p2pkm_drop on macOS/Linux instead of ~/Downloads/P2P_Drop so macOS TCC
+            // (Downloads Folder protection) never blocks File::create with EPERM.
+            std::env::temp_dir().join("p2pkm_drop")
         }
     }
 
     /// Streams copied files and recursive folders to all connected peers in 256KB chunks
     /// directly from disk, then notifies them to stage the root paths into their OS clipboard.
     pub async fn broadcast_copied_paths(&self, paths: &[std::path::PathBuf]) {
-        if paths.is_empty() {
+        if self.is_paused() || paths.is_empty() {
             return;
         }
+        let peer_ids: Vec<PeerId> = self.connected_peers().await;
+        if peer_ids.is_empty() {
+            return;
+        }
+
         let mut root_names = Vec::new();
         let mut files_to_send: Vec<(String, std::path::PathBuf)> = Vec::new();
         let mut offer_items = Vec::new();
@@ -659,11 +670,17 @@ impl MeshNode {
         for p in paths {
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 root_names.push(name.to_string());
-                let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                let is_dir = p.is_dir();
+                // Normalize directory size to 0 so Windows & macOS produce identical BLAKE3 hashes.
+                let size = if is_dir {
+                    0
+                } else {
+                    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+                };
                 offer_items.push(p2pkm_engine::FileOfferItem {
                     name: name.to_string(),
                     size,
-                    is_dir: p.is_dir(),
+                    is_dir,
                 });
                 collect_files_recursive(p, name, &mut files_to_send);
             }
@@ -681,7 +698,14 @@ impl MeshNode {
             return;
         }
 
-        let peer_ids: Vec<PeerId> = self.connected_peers().await;
+        info!(
+            roots = ?root_names,
+            file_count = files_to_send.len(),
+            peers = peer_ids.len(),
+            "Broadcasting copied files to connected peers"
+        );
+
+        let mut any_peer_ok = false;
         for pid in peer_ids {
             let mut all_ok = true;
             for (rel_path, full_path) in &files_to_send {
@@ -694,16 +718,32 @@ impl MeshNode {
             if all_ok {
                 if let Some(sess) = self.peers.read().await.get(&pid).cloned() {
                     let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-                    let _ = send_reliable(
+                    match send_reliable_with_timeout(
                         &sess.conn,
                         &Packet::ClipboardFilesStaged {
                             seq,
                             root_names: root_names.clone(),
                         },
+                        Duration::from_secs(5),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(()) => {
+                            any_peer_ok = true;
+                            info!(hostname = %sess.hostname, roots = ?root_names, "Notified peer of staged clipboard files");
+                        }
+                        Err(e) => {
+                            warn!(hostname = %sess.hostname, ?e, "Failed to send ClipboardFilesStaged packet");
+                        }
+                    }
                 }
             }
+        }
+
+        if !any_peer_ok {
+            // Allow retrying the same files if all peer transfers failed.
+            let mut guard = self.clipboard_guard.lock().await;
+            *guard = ClipboardLoopGuard::new();
         }
     }
 
@@ -1025,11 +1065,18 @@ impl MeshNode {
                     let file_size = u64::from_le_bytes(size_buf) as usize;
                     let dest_path = Self::staging_dir().join(&clean_path);
                     if let Some(parent) = dest_path.parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
+                        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                            warn!(path = %parent.display(), ?e, "Failed to create staging directory");
+                        }
                     }
-                    let Ok(mut out_file) = tokio::fs::File::create(&dest_path).await else {
-                        let _ = send.write_all(&[0x00]).await;
-                        return;
+                    let mut out_file = match tokio::fs::File::create(&dest_path).await {
+                        Ok(f) => f,
+                        Err(e) => {
+                            warn!(path = %dest_path.display(), ?e, "Failed to create staged file");
+                            let _ = send.write_all(&[0x00]).await;
+                            let _ = send.finish();
+                            return;
+                        }
                     };
 
                     use tokio::io::AsyncWriteExt;
@@ -1487,11 +1534,16 @@ impl MeshNode {
                 for name in root_names {
                     if let Ok(clean) = sanitize_rel_path(&name) {
                         let p = base.join(clean);
-                        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        let is_dir = p.is_dir();
+                        let size = if is_dir {
+                            0
+                        } else {
+                            std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                        };
                         offer_items.push(p2pkm_engine::FileOfferItem {
                             name,
                             size,
-                            is_dir: p.is_dir(),
+                            is_dir,
                         });
                         staged_paths.push(p);
                     }
