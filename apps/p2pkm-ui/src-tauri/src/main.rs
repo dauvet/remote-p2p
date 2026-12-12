@@ -651,6 +651,56 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
 
             let app_handle = app.handle().clone();
             std::thread::Builder::new()
+                .name("p2premote-user-clipboard".into())
+                .spawn(move || {
+                    fn post_to_daemon(path: &str, content_type: &str, body: &[u8]) {
+                        use std::io::Write;
+                        let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                            &"127.0.0.1:51998".parse().unwrap(),
+                            Duration::from_millis(500),
+                        ) else {
+                            return;
+                        };
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let header = format!(
+                            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:51998\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+
+                    if let Err(e) =
+                        p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| match item
+                        {
+                            ClipboardContent::Text(txt) => {
+                                post_to_daemon(
+                                    "/api/clipboard/text",
+                                    "text/plain; charset=utf-8",
+                                    txt.as_bytes(),
+                                );
+                            }
+                            ClipboardContent::Files(paths) => {
+                                let list: Vec<String> = paths
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect();
+                                if let Ok(json) = serde_json::to_vec(&list) {
+                                    post_to_daemon(
+                                        "/api/clipboard/files",
+                                        "application/json",
+                                        &json,
+                                    );
+                                }
+                            }
+                        })
+                    {
+                        error!(?e, "User-session WinClipboardProvider listener failed");
+                    }
+                })
+                .ok();
+
+            std::thread::Builder::new()
                 .name("p2premote-single-instance".into())
                 .spawn(move || {
                     use std::io::Read;
@@ -840,15 +890,48 @@ fn run_embedded_daemon() {
                 let ao = Arc::clone(&http_allow_out);
 
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let Ok(sz) = stream.read(&mut buf).await else { return };
-                    if sz == 0 { return; }
-                    let req = String::from_utf8_lossy(&buf[..sz]);
-                    let first = req.lines().next().unwrap_or("");
+                    let mut req_buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 8192];
+                    let mut header_end = None;
+                    let mut content_length: usize = 0;
+                    let max_body = p2pkm_proto::MAX_CLIPBOARD_TEXT_BYTES + 64 * 1024;
+                    loop {
+                        let Ok(nread) = stream.read(&mut tmp).await else { return };
+                        if nread == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..nread]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr_str = String::from_utf8_lossy(&req_buf[..pos]);
+                                for line in hdr_str.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length =
+                                                v.trim().parse::<usize>().unwrap_or(0).min(max_body);
+                                        }
+                                    }
+                                }
+                            } else if req_buf.len() > 16 * 1024 {
+                                return;
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            if req_buf.len() >= hend + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(hend) = header_end else { return };
+                    let hdr_str = String::from_utf8_lossy(&req_buf[..hend - 4]);
+                    let first = hdr_str.lines().next().unwrap_or("");
                     let mut parts = first.split_whitespace();
                     let method = parts.next().unwrap_or("GET");
                     let path = parts.next().unwrap_or("/");
-                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                    let body_bytes = &req_buf[hend..(hend + content_length).min(req_buf.len())];
+                    let raw_body = String::from_utf8_lossy(body_bytes);
+                    let body = raw_body.trim();
 
                     let (status, ctype, resp_body) = match (method, path) {
                         ("GET", "/") | ("GET", "/index.html") => {
@@ -984,6 +1067,27 @@ fn run_embedded_daemon() {
                             });
                             ("200 OK", "application/json", r#"{"ok":true}"#.into())
                         }
+                        ("POST", "/api/clipboard/text") => {
+                            let txt = raw_body.into_owned();
+                            let node_c = Arc::clone(&n);
+                            tokio::spawn(async move {
+                                node_c.broadcast_clipboard_text(&txt).await;
+                            });
+                            ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", "/api/clipboard/files") => {
+                            if let Ok(raw_paths) = serde_json::from_str::<Vec<String>>(body) {
+                                let paths: Vec<std::path::PathBuf> =
+                                    raw_paths.into_iter().map(std::path::PathBuf::from).collect();
+                                let node_c = Arc::clone(&n);
+                                tokio::spawn(async move {
+                                    node_c.broadcast_copied_paths(&paths).await;
+                                });
+                                ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                            } else {
+                                ("400 Bad Request", "application/json", r#"{"ok":false}"#.into())
+                            }
+                        }
                         ("POST", "/api/exit") => {
                             std::thread::spawn(|| {
                                 use std::io::Write;
@@ -1047,27 +1151,12 @@ fn run_embedded_daemon() {
             }
         });
 
-        // 3. Clipboard listener
-        let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardContent>(32);
-        std::thread::Builder::new()
-            .name("p2premote-clipboard".into())
-            .spawn(move || {
-                if let Err(e) = p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
-                    let _ = clip_tx.blocking_send(item);
-                }) {
-                    error!(?e, "WinClipboardProvider listener failed");
-                }
-            })
-            .ok();
-        let node_clip = Arc::clone(&node);
-        tokio::spawn(async move {
-            while let Some(item) = clip_rx.recv().await {
-                match item {
-                    ClipboardContent::Text(txt) => node_clip.broadcast_clipboard_text(&txt).await,
-                    ClipboardContent::Files(paths) => node_clip.broadcast_copied_paths(&paths).await,
-                }
-            }
-        });
+        // 3. Clipboard listener note:
+        // In Windows Service mode (LocalSystem), Windows Clipboard User-SID Isolation blocks
+        // LocalSystem from reading Explorer/user clipboard formats (CF_HDROP / CF_UNICODETEXT).
+        // Outgoing clipboard watching runs in the normal-user Service-Client UI and forwards
+        // text/files via POST /api/clipboard/text and /api/clipboard/files, while this daemon
+        // writes incoming remote clipboard payloads into the OS clipboard via WinClipboardProvider.
 
         // 4. OS hook loop
         let input_notify = Arc::new(tokio::sync::Notify::new());

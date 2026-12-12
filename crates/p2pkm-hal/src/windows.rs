@@ -1009,11 +1009,19 @@ impl WinClipboardProvider {
     pub fn run_listener<F: Fn(ClipboardContent) + Send + 'static>(
         on_change: F,
     ) -> Result<(), HalError> {
-        tracing::info!("WinClipboardProvider listener started (GetClipboardSequenceNumber)");
+        let _ = attach_thread_to_active_input_desktop();
         let mut last_seq = unsafe { GetClipboardSequenceNumber() };
+        tracing::info!(
+            initial_seq = last_seq,
+            "WinClipboardProvider listener started (GetClipboardSequenceNumber)"
+        );
         loop {
             std::thread::sleep(std::time::Duration::from_millis(150));
-            let cur_seq = unsafe { GetClipboardSequenceNumber() };
+            let mut cur_seq = unsafe { GetClipboardSequenceNumber() };
+            if cur_seq == 0 {
+                let _ = attach_thread_to_active_input_desktop();
+                cur_seq = unsafe { GetClipboardSequenceNumber() };
+            }
             if cur_seq == last_seq {
                 continue;
             }
@@ -1032,13 +1040,20 @@ impl WinClipboardProvider {
                 continue;
             }
 
-            let content = if unsafe { IsClipboardFormatAvailable(CF_HDROP).is_ok() } {
+            let has_hdrop = unsafe { IsClipboardFormatAvailable(CF_HDROP).is_ok() };
+            let content = if has_hdrop {
                 WinClipboardProvider
                     .get_files()
                     .map(ClipboardContent::Files)
             } else {
                 WinClipboardProvider.get_text().map(ClipboardContent::Text)
             };
+            tracing::info!(
+                cur_seq,
+                has_hdrop,
+                has_content = content.is_some(),
+                "WinClipboardProvider detected local clipboard change"
+            );
             if let Some(item) = content {
                 on_change(item);
             }

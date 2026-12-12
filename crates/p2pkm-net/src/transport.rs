@@ -656,10 +656,12 @@ impl MeshNode {
     /// directly from disk, then notifies them to stage the root paths into their OS clipboard.
     pub async fn broadcast_copied_paths(&self, paths: &[std::path::PathBuf]) {
         if self.is_paused() || paths.is_empty() {
+            warn!(paused = self.is_paused(), count = paths.len(), "Skipping broadcast_copied_paths (paused or empty)");
             return;
         }
         let peer_ids: Vec<PeerId> = self.connected_peers().await;
         if peer_ids.is_empty() {
+            warn!(?paths, "Skipping broadcast_copied_paths (no connected peers)");
             return;
         }
 
@@ -686,6 +688,7 @@ impl MeshNode {
             }
         }
         if files_to_send.is_empty() {
+            warn!(?paths, "Skipping broadcast_copied_paths (no readable files collected — e.g. empty folder or inaccessible path)");
             return;
         }
 
@@ -695,6 +698,7 @@ impl MeshNode {
             guard.on_local_change(&payload).is_some()
         };
         if !is_new {
+            info!(roots = ?root_names, "Suppressed copied files echo via ClipboardLoopGuard");
             return;
         }
 
