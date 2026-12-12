@@ -7,16 +7,15 @@ use rtrb::Producer;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::w;
-use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 const MONITORINFOF_PRIMARY: u32 = 1;
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -40,14 +39,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, RegisterClassW, SetCursorPos, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLMHF_INJECTED,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLMHF_INJECTED,
     LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLIPBOARDUPDATE,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WM_XBUTTONUP,
 };
 
 struct HookState {
@@ -996,6 +994,8 @@ pub fn unpark_cursor() {}
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 
+static LAST_SELF_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
+
 pub struct WinClipboardProvider;
 
 impl WinClipboardProvider {
@@ -1003,76 +1003,46 @@ impl WinClipboardProvider {
         Arc::new(Self)
     }
 
-    /// Runs a blocking Win32 message-only window (`HWND_MESSAGE`) listening for `WM_CLIPBOARDUPDATE`.
-    /// Emits `ClipboardContent::Files` (if CF_HDROP) or `ClipboardContent::Text`.
+    /// Watches OS clipboard changes via `GetClipboardSequenceNumber()` polling (150ms).
+    /// Unlike `HWND_MESSAGE` + `WM_CLIPBOARDUPDATE`, this works reliably across all
+    /// integrity levels including `LocalSystem` Windows Service (`P2PRemoteService`).
     pub fn run_listener<F: Fn(ClipboardContent) + Send + 'static>(
         on_change: F,
     ) -> Result<(), HalError> {
-        thread_local! {
-            static CB_HANDLER: RefCell<Option<Box<dyn Fn(ClipboardContent)>>> = const { RefCell::new(None) };
-        }
-        CB_HANDLER.with(|c| *c.borrow_mut() = Some(Box::new(on_change)));
-
-        unsafe extern "system" fn wnd_proc(
-            hwnd: HWND,
-            msg: u32,
-            wparam: WPARAM,
-            lparam: LPARAM,
-        ) -> LRESULT {
-            if msg == WM_CLIPBOARDUPDATE {
-                let content = if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
-                    WinClipboardProvider
-                        .get_files()
-                        .map(ClipboardContent::Files)
-                } else {
-                    WinClipboardProvider.get_text().map(ClipboardContent::Text)
-                };
-                if let Some(item) = content {
-                    CB_HANDLER.with(|c| {
-                        if let Some(cb) = c.borrow().as_ref() {
-                            cb(item);
-                        }
-                    });
-                }
-                return LRESULT(0);
+        tracing::info!("WinClipboardProvider listener started (GetClipboardSequenceNumber)");
+        let mut last_seq = unsafe { GetClipboardSequenceNumber() };
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let cur_seq = unsafe { GetClipboardSequenceNumber() };
+            if cur_seq == last_seq {
+                continue;
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
+            last_seq = cur_seq;
 
-        unsafe {
-            let class_name = w!("P2PKMClipboardListener");
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(wnd_proc),
-                lpszClassName: class_name,
-                ..Default::default()
+            let self_seq = LAST_SELF_WRITE_SEQ.load(Ordering::SeqCst);
+            if self_seq != 0 && cur_seq == self_seq {
+                continue;
+            }
+
+            // Brief settle delay so Explorer / IDEs finish populating all clipboard formats
+            // and any concurrent self-write finishes recording LAST_SELF_WRITE_SEQ.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let self_seq_after = LAST_SELF_WRITE_SEQ.load(Ordering::SeqCst);
+            if self_seq_after != 0 && cur_seq == self_seq_after {
+                continue;
+            }
+
+            let content = if unsafe { IsClipboardFormatAvailable(CF_HDROP).is_ok() } {
+                WinClipboardProvider
+                    .get_files()
+                    .map(ClipboardContent::Files)
+            } else {
+                WinClipboardProvider.get_text().map(ClipboardContent::Text)
             };
-            RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(
-                Default::default(),
-                class_name,
-                w!(""),
-                Default::default(),
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                None,
-                None,
-                None,
-            )
-            .map_err(|e| HalError::HookInstall(e.to_string()))?;
-
-            AddClipboardFormatListener(hwnd)
-                .map_err(|e| HalError::HookInstall(e.to_string()))?;
-
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            if let Some(item) = content {
+                on_change(item);
             }
         }
-        Ok(())
     }
 }
 
@@ -1177,6 +1147,7 @@ impl ClipboardProvider for WinClipboardProvider {
                 }
             }
             let _ = CloseClipboard();
+            LAST_SELF_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
         }
     }
 
@@ -1289,6 +1260,7 @@ impl ClipboardProvider for WinClipboardProvider {
                 }
             }
             let _ = CloseClipboard();
+            LAST_SELF_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
         }
     }
 }

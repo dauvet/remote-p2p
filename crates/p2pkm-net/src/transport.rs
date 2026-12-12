@@ -793,9 +793,9 @@ impl MeshNode {
             .await
             .map_err(|e| NetError::Connection(e.to_string()))?;
 
-        let (mut send, mut recv) = conn
-            .open_bi()
+        let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(5), conn.open_bi())
             .await
+            .map_err(|_| NetError::Connection("open_bi timed out".into()))?
             .map_err(|e| NetError::Connection(e.to_string()))?;
 
         let path_bytes = rel_path.as_bytes();
@@ -826,8 +826,9 @@ impl MeshNode {
             .map_err(|e| NetError::Connection(e.to_string()))?;
 
         let mut ack = [0u8; 1];
-        recv.read_exact(&mut ack)
+        tokio::time::timeout(Duration::from_secs(15), recv.read_exact(&mut ack))
             .await
+            .map_err(|_| NetError::Connection("file transfer ack timed out".into()))?
             .map_err(|e| NetError::Connection(e.to_string()))?;
         if ack[0] != 0x01 {
             return Err(NetError::Connection("file transfer rejected".into()));
@@ -856,9 +857,9 @@ impl MeshNode {
             .ok_or(NetError::PeerNotConnected)?;
 
         let hash = *blake3::hash(data).as_bytes();
-        let (mut send, mut recv) = conn
-            .open_bi()
+        let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(5), conn.open_bi())
             .await
+            .map_err(|_| NetError::Connection("open_bi timed out".into()))?
             .map_err(|e| NetError::Connection(e.to_string()))?;
 
         let path_bytes = rel_path.as_bytes();
@@ -882,8 +883,9 @@ impl MeshNode {
             .map_err(|e| NetError::Connection(e.to_string()))?;
 
         let mut ack = [0u8; 1];
-        recv.read_exact(&mut ack)
+        tokio::time::timeout(Duration::from_secs(15), recv.read_exact(&mut ack))
             .await
+            .map_err(|_| NetError::Connection("file transfer ack timed out".into()))?
             .map_err(|e| NetError::Connection(e.to_string()))?;
         if ack[0] != 0x01 {
             return Err(NetError::Connection("file transfer rejected or checksum failed".into()));
@@ -1068,6 +1070,9 @@ impl MeshNode {
                         if let Err(e) = tokio::fs::create_dir_all(parent).await {
                             warn!(path = %parent.display(), ?e, "Failed to create staging directory");
                         }
+                    }
+                    if dest_path.is_dir() {
+                        let _ = tokio::fs::remove_dir_all(&dest_path).await;
                     }
                     let mut out_file = match tokio::fs::File::create(&dest_path).await {
                         Ok(f) => f,
@@ -1522,8 +1527,11 @@ impl MeshNode {
                     guard.on_remote_receive(remote_id, &payload)
                 };
                 if apply {
-                    if let Some(cp) = &self.clipboard_provider {
-                        cp.set_text(&text);
+                    if let Some(cp) = self.clipboard_provider.clone() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cp.set_text(&text);
+                        })
+                        .await;
                     }
                 }
             }
@@ -1554,9 +1562,12 @@ impl MeshNode {
                     guard.on_remote_receive(remote_id, &payload)
                 };
                 if apply && !staged_paths.is_empty() {
-                    info!(count = staged_paths.len(), "Staged remote files into OS clipboard");
-                    if let Some(cp) = &self.clipboard_provider {
-                        cp.set_files(&staged_paths);
+                    info!(count = staged_paths.len(), paths = ?staged_paths, "Staged remote files into OS clipboard");
+                    if let Some(cp) = self.clipboard_provider.clone() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cp.set_files(&staged_paths);
+                        })
+                        .await;
                     }
                 }
             }
@@ -2163,5 +2174,293 @@ mod tests {
         assert_eq!(win.focus_state().await, FocusState::Local);
         assert_eq!(mac.focus_state().await, FocusState::Local);
         assert!(!ctrl_mac.is_suppressed());
+    }
+
+    async fn make_connected_clip_pair(
+        tag: u8,
+    ) -> (
+        Arc<MeshNode>,
+        Arc<p2pkm_hal::MockClipboard>,
+        Arc<MeshNode>,
+        Arc<p2pkm_hal::MockClipboard>,
+    ) {
+        use p2pkm_hal::MockClipboard;
+        let peer_mac = [tag; 16];
+        let peer_win = [tag.wrapping_add(1); 16];
+        let clip_mac = MockClipboard::new();
+        let clip_win = MockClipboard::new();
+
+        let disp_mac = PeerDisplayNode {
+            peer_id: peer_mac,
+            hostname: "MAC".into(),
+            canvas_x: 0.0,
+            canvas_y: 0.0,
+            logical_w: 1512.0,
+            logical_h: 982.0,
+            physical_w: 1512,
+            physical_h: 982,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let disp_win = PeerDisplayNode {
+            peer_id: peer_win,
+            hostname: "WIN".into(),
+            canvas_x: 1512.0,
+            canvas_y: 0.0,
+            logical_w: 1920.0,
+            logical_h: 1080.0,
+            physical_w: 1920,
+            physical_h: 1080,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        };
+
+        let mac = MeshNode::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_mac,
+            OsKind::MacOS,
+            "MAC".into(),
+            disp_mac,
+            KeyMapMode::AltCmdSwap,
+            HookControl::new(),
+            MockInputHal::new(),
+            Some(clip_mac.clone()),
+        )
+        .await
+        .unwrap();
+
+        let win = MeshNode::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_win,
+            OsKind::Windows,
+            "WIN".into(),
+            disp_win,
+            KeyMapMode::AltCmdSwap,
+            HookControl::new(),
+            MockInputHal::new(),
+            Some(clip_win.clone()),
+        )
+        .await
+        .unwrap();
+
+        mac.connect_peer(win.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        (mac, clip_mac, win, clip_win)
+    }
+
+    #[tokio::test]
+    async fn bidirectional_multi_turn_file_copy_and_echo_suppression() {
+        let (mac, clip_mac, win, clip_win) = make_connected_clip_pair(0xB1).await;
+
+        let tmp = std::env::temp_dir().join("p2pkm_test_bidir_files");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let m1 = tmp.join("m1_from_mac.json");
+        let w1 = tmp.join("w1_from_win.txt");
+        let m2 = tmp.join("m2_from_mac.bin");
+        let w2 = tmp.join("w2_from_win.txt");
+        std::fs::write(&m1, b"{\"from\":\"mac1\"}").unwrap();
+        std::fs::write(&w1, b"hello from windows 1").unwrap();
+        std::fs::write(&m2, vec![0xABu8; 300_000]).unwrap();
+        std::fs::write(&w2, b"hello from windows 2").unwrap();
+
+        // Turn 1: Mac -> Win (m1)
+        mac.broadcast_copied_paths(&[m1.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let win_staged = clip_win.get_files().expect("Win must receive m1");
+        assert_eq!(win_staged[0].file_name().unwrap(), "m1_from_mac.json");
+        assert_eq!(std::fs::read(&win_staged[0]).unwrap(), b"{\"from\":\"mac1\"}");
+
+        // Simulate Windows OS firing 2 duplicate echo notifications for m1 -> must NOT bounce to Mac!
+        win.broadcast_copied_paths(&win_staged).await;
+        win.broadcast_copied_paths(&win_staged).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(clip_mac.get_files().is_none(), "Echo from Win must not overwrite Mac");
+
+        // Turn 2: Win -> Mac (w1) — the exact failing user scenario!
+        win.broadcast_copied_paths(&[w1.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mac_staged = clip_mac.get_files().expect("Mac must receive w1");
+        assert_eq!(mac_staged[0].file_name().unwrap(), "w1_from_win.txt");
+        assert_eq!(std::fs::read(&mac_staged[0]).unwrap(), b"hello from windows 1");
+
+        // Simulate Mac OS echo for w1 -> must NOT bounce back to Win!
+        mac.broadcast_copied_paths(&mac_staged).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            clip_win.get_files().unwrap()[0].file_name().unwrap(),
+            "m1_from_mac.json"
+        );
+
+        // Turn 3: Mac -> Win (m2, multi-chunk > 256KB)
+        mac.broadcast_copied_paths(&[m2.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let win_staged2 = clip_win.get_files().expect("Win must receive m2");
+        assert_eq!(win_staged2[0].file_name().unwrap(), "m2_from_mac.bin");
+        assert_eq!(std::fs::read(&win_staged2[0]).unwrap().len(), 300_000);
+
+        // Turn 4: Win -> Mac (w2)
+        win.broadcast_copied_paths(&[w2.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mac_staged2 = clip_mac.get_files().expect("Mac must receive w2");
+        assert_eq!(mac_staged2[0].file_name().unwrap(), "w2_from_win.txt");
+        assert_eq!(std::fs::read(&mac_staged2[0]).unwrap(), b"hello from windows 2");
+
+        // Turn 5: Mac explicitly re-copies original m1 AGAIN -> Win MUST receive m1 again!
+        mac.broadcast_copied_paths(&[m1.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let win_staged3 = clip_win.get_files().expect("Win must receive re-copied m1");
+        assert_eq!(win_staged3[0].file_name().unwrap(), "m1_from_mac.json");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mixed_files_long_text_and_folders_ping_pong() {
+        let (mac, clip_mac, win, clip_win) = make_connected_clip_pair(0xC1).await;
+
+        let tmp = std::env::temp_dir().join("p2pkm_test_mixed_pingpong");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let folder = tmp.join("pkg_mix");
+        std::fs::create_dir_all(folder.join("nested")).unwrap();
+        std::fs::write(folder.join("nested").join("a.txt"), b"folder content").unwrap();
+        let f_mac = tmp.join("after_text_mac.txt");
+        let f_win = tmp.join("after_file_win.txt");
+        std::fs::write(&f_mac, b"mac after text").unwrap();
+        std::fs::write(&f_win, b"win after file").unwrap();
+
+        // 1. Mac copies folder -> Win
+        mac.broadcast_copied_paths(&[folder.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let win_dir = clip_win.get_files().unwrap();
+        assert_eq!(win_dir[0].file_name().unwrap(), "pkg_mix");
+        assert_eq!(
+            std::fs::read(win_dir[0].join("nested").join("a.txt")).unwrap(),
+            b"folder content"
+        );
+
+        // 2. Win copies 128KB Vietnamese UTF-8 text -> Mac
+        let long_text = "Xin chào P2P Remote! ".repeat(5000);
+        win.broadcast_clipboard_text(&long_text).await;
+        for _ in 0..30 {
+            if clip_mac.get_text().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(clip_mac.get_text().as_deref(), Some(long_text.as_str()));
+
+        // 3. Mac copies file -> Win
+        mac.broadcast_copied_paths(&[f_mac]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            clip_win.get_files().unwrap()[0].file_name().unwrap(),
+            "after_text_mac.txt"
+        );
+
+        // 4. Win copies file -> Mac
+        win.broadcast_copied_paths(&[f_win]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            clip_mac.get_files().unwrap()[0].file_name().unwrap(),
+            "after_file_win.txt"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn copy_while_disconnected_does_not_poison_retry_after_connect() {
+        use p2pkm_hal::MockClipboard;
+        let peer_win = [0xD1u8; 16];
+        let peer_mac = [0xD2u8; 16];
+        let clip_mac = MockClipboard::new();
+
+        let win = MeshNode::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_win,
+            OsKind::Windows,
+            "WIN".into(),
+            HookControl::new(),
+            MockInputHal::new(),
+        )
+        .await
+        .unwrap();
+
+        let tmp = std::env::temp_dir().join("p2pkm_test_offline_retry");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let f = tmp.join("offline_retry.txt");
+        std::fs::write(&f, b"retry works!").unwrap();
+
+        // Copy while disconnected (0 peers)
+        win.broadcast_copied_paths(&[f.clone()]).await;
+
+        // Now bring Mac online and connect
+        let disp_mac = PeerDisplayNode {
+            peer_id: peer_mac,
+            hostname: "MAC".into(),
+            canvas_x: 0.0,
+            canvas_y: 0.0,
+            logical_w: 1512.0,
+            logical_h: 982.0,
+            physical_w: 1512,
+            physical_h: 982,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let mac = MeshNode::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_mac,
+            OsKind::MacOS,
+            "MAC".into(),
+            disp_mac,
+            KeyMapMode::AltCmdSwap,
+            HookControl::new(),
+            MockInputHal::new(),
+            Some(clip_mac.clone()),
+        )
+        .await
+        .unwrap();
+
+        win.connect_peer(mac.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Re-copy the exact same file -> MUST now deliver to Mac!
+        win.broadcast_copied_paths(&[f]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let staged = clip_mac.get_files().expect("Mac must receive retried file");
+        assert_eq!(staged[0].file_name().unwrap(), "offline_retry.txt");
+        assert_eq!(std::fs::read(&staged[0]).unwrap(), b"retry works!");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn overwrite_same_filename_with_updated_content() {
+        let (mac, _clip_mac, _win, clip_win) = make_connected_clip_pair(0xE1).await;
+
+        let tmp = std::env::temp_dir().join("p2pkm_test_overwrite_same");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let report = tmp.join("report_overwrite.txt");
+
+        std::fs::write(&report, b"version 1").unwrap();
+        mac.broadcast_copied_paths(&[report.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let s1 = clip_win.get_files().unwrap();
+        assert_eq!(std::fs::read(&s1[0]).unwrap(), b"version 1");
+
+        std::fs::write(&report, b"version 2 - updated content!").unwrap();
+        mac.broadcast_copied_paths(&[report]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let s2 = clip_win.get_files().unwrap();
+        assert_eq!(std::fs::read(&s2[0]).unwrap(), b"version 2 - updated content!");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

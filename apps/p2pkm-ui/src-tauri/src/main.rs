@@ -1052,9 +1052,11 @@ fn run_embedded_daemon() {
         std::thread::Builder::new()
             .name("p2premote-clipboard".into())
             .spawn(move || {
-                let _ = p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
+                if let Err(e) = p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
                     let _ = clip_tx.blocking_send(item);
-                });
+                }) {
+                    error!(?e, "WinClipboardProvider listener failed");
+                }
             })
             .ok();
         let node_clip = Arc::clone(&node);
@@ -1404,9 +1406,11 @@ fn main() {
             .name("p2pkm-clipboard".into())
             .spawn(move || {
                 #[cfg(target_os = "windows")]
-                let _ = p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
+                if let Err(e) = p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
                     let _ = clip_tx.blocking_send(item);
-                });
+                }) {
+                    error!(?e, "WinClipboardProvider listener failed");
+                }
                 #[cfg(target_os = "macos")]
                 p2pkm_hal::macos::MacClipboardProvider::run_listener(move |item| {
                     let _ = clip_tx.blocking_send(item);

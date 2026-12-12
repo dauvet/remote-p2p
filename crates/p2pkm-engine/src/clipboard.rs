@@ -1,5 +1,8 @@
 use p2pkm_proto::PeerId;
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+const ECHO_SUPPRESS_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardPayload {
@@ -39,10 +42,11 @@ impl ClipboardPayload {
     }
 }
 
-/// Prevents infinite clipboard sync loops across peers using BLAKE3 content hashing.
+/// Prevents infinite clipboard sync loops across peers using BLAKE3 content hashing
+/// while still allowing users to explicitly re-copy the same item across turns.
 #[derive(Default)]
 pub struct ClipboardLoopGuard {
-    last_hash: Option<[u8; 32]>,
+    remote_echo: Option<([u8; 32], Instant)>,
 }
 
 impl ClipboardLoopGuard {
@@ -51,25 +55,31 @@ impl ClipboardLoopGuard {
     }
 
     /// Called when the local OS reports a clipboard change.
-    /// Returns `Some((hash, payload))` if this is genuinely new content to broadcast,
-    /// or `None` if it matches the content we just applied from a remote peer.
+    /// Returns `Some(hash)` if this change should be broadcast to peers,
+    /// or `None` if it is a recent self-echo of content we just applied from a remote peer.
     pub fn on_local_change(&mut self, payload: &ClipboardPayload) -> Option<[u8; 32]> {
         let hash = payload.blake3_hash();
-        if self.last_hash == Some(hash) {
-            return None;
+        if let Some((echo_hash, applied_at)) = self.remote_echo {
+            if echo_hash == hash && applied_at.elapsed() < ECHO_SUPPRESS_WINDOW {
+                return None;
+            }
         }
-        self.last_hash = Some(hash);
+        // Any non-echo local copy clears the pending remote echo marker.
+        self.remote_echo = None;
         Some(hash)
     }
 
     /// Called right BEFORE writing a remote peer's clipboard payload into the local OS.
-    /// Returns `true` if the payload is new and should be applied locally.
+    /// Applies explicit remote updates (deduplicating identical packets within the short
+    /// echo window) and arms the self-echo suppressor.
     pub fn on_remote_receive(&mut self, _from: PeerId, payload: &ClipboardPayload) -> bool {
         let hash = payload.blake3_hash();
-        if self.last_hash == Some(hash) {
-            return false;
+        if let Some((echo_hash, applied_at)) = self.remote_echo {
+            if echo_hash == hash && applied_at.elapsed() < ECHO_SUPPRESS_WINDOW {
+                return false;
+            }
         }
-        self.last_hash = Some(hash);
+        self.remote_echo = Some((hash, Instant::now()));
         true
     }
 }
@@ -101,5 +111,10 @@ mod tests {
         assert!(guard_b.on_local_change(&img).is_some());
         assert!(guard_a.on_remote_receive(peer_b, &img));
         assert!(guard_a.on_local_change(&img).is_none());
+
+        // 6. User explicitly re-copies original text on A -> MUST broadcast to B again!
+        assert!(guard_a.on_local_change(&clip).is_some());
+        assert!(guard_b.on_remote_receive(peer_a, &clip));
+        assert!(guard_b.on_local_change(&clip).is_none());
     }
 }

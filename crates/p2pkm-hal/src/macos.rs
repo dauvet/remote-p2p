@@ -946,6 +946,9 @@ pub fn unpark_cursor() {
     let _ = CGDisplay::main().show_cursor();
 }
 
+static LAST_SELF_WRITE_COUNT: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(isize::MIN);
+
 pub struct MacClipboardProvider;
 
 impl MacClipboardProvider {
@@ -956,15 +959,33 @@ impl MacClipboardProvider {
     /// Zero-overhead clipboard watcher: polls `NSPasteboard.changeCount` in-process (~5us)
     /// and only invokes `osascript`/`pbpaste` when the clipboard actually changes.
     pub fn run_listener<F: Fn(ClipboardContent) + Send + 'static>(on_change: F) {
+        tracing::info!("MacClipboardProvider listener started (NSPasteboard.changeCount)");
         let mut last_count: Option<isize> = unsafe { pasteboard_change_count() };
         let mut last: Option<ClipboardContent> = None;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(200));
             let cur_count = unsafe { pasteboard_change_count() };
             if cur_count.is_some() && cur_count == last_count {
                 continue;
             }
             last_count = cur_count;
+
+            let self_count = LAST_SELF_WRITE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(c) = cur_count {
+                if self_count != isize::MIN && c == self_count {
+                    continue;
+                }
+            }
+
+            // Small settle delay so Finder / apps finish populating pasteboard & self-write finishes.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let self_count_after = LAST_SELF_WRITE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(c) = cur_count {
+                if self_count_after != isize::MIN && c == self_count_after {
+                    continue;
+                }
+            }
+
             let current = if let Some(files) = Self.get_files() {
                 Some(ClipboardContent::Files(files))
             } else {
@@ -1043,7 +1064,11 @@ impl ClipboardProvider for MacClipboardProvider {
                             "MacClipboardProvider::set_text failed waiting for pbcopy"
                         );
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(c) = unsafe { pasteboard_change_count() } {
+                            LAST_SELF_WRITE_COUNT.store(c, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -1061,25 +1086,29 @@ impl ClipboardProvider for MacClipboardProvider {
 ObjC.import("AppKit");
 var pb = $.NSPasteboard.generalPasteboard;
 var out = [];
-var opts = $({ NSPasteboardURLReadingFileURLsOnlyKey: true });
-var urls = pb.readObjectsForClassesOptions($([$.NSURL]), opts);
-if (urls && urls.count > 0) {
-  for (var i = 0; i < urls.count; i++) {
-    var u = urls.objectAtIndex(i);
-    if (u.isFileURL) {
-      var fp = u.filePathURL;
-      var p = fp ? fp.path : u.path;
-      if (p) out.push(ObjC.unwrap(p));
+try {
+  var opts = $({ NSPasteboardURLReadingFileURLsOnlyKey: true });
+  var urls = pb.readObjectsForClassesOptions($([$.NSURL]), opts);
+  if (urls && urls.count > 0) {
+    for (var i = 0; i < urls.count; i++) {
+      var u = urls.objectAtIndex(i);
+      if (u.isFileURL) {
+        var fp = u.filePathURL;
+        var p = fp ? fp.path : u.path;
+        if (p) out.push(ObjC.unwrap(p));
+      }
     }
   }
-}
+} catch (e) {}
 if (out.length === 0) {
-  var plist = pb.propertyListForType("NSFilenamesPboardType");
-  if (plist && plist.count > 0) {
-    for (var i = 0; i < plist.count; i++) {
-      out.push(ObjC.unwrap(plist.objectAtIndex(i)));
+  try {
+    var plist = pb.propertyListForType("NSFilenamesPboardType");
+    if (plist && plist.count > 0) {
+      for (var i = 0; i < plist.count; i++) {
+        out.push(ObjC.unwrap(plist.objectAtIndex(i)));
+      }
     }
-  }
+  } catch (e) {}
 }
 out.join("\n");"#;
         let out = match std::process::Command::new("osascript")
@@ -1147,7 +1176,8 @@ var paths = [{}];
 for (var i = 0; i < paths.length; i++) {{
   arr.addObject($.NSURL.fileURLWithPath(paths[i]));
 }}
-pb.writeObjects(arr);"#,
+var ok = pb.writeObjects(arr);
+if (!ok) { throw new Error("NSPasteboard.writeObjects returned false"); }"#,
             arr_items.join(", ")
         );
         match std::process::Command::new("osascript")
@@ -1163,6 +1193,8 @@ pb.writeObjects(arr);"#,
                         stderr = %String::from_utf8_lossy(&out.stderr),
                         "MacClipboardProvider::set_files osascript failed"
                     );
+                } else if let Some(c) = unsafe { pasteboard_change_count() } {
+                    LAST_SELF_WRITE_COUNT.store(c, std::sync::atomic::Ordering::SeqCst);
                 }
             }
             Err(e) => {
