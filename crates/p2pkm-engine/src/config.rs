@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub overshoot_px: i32,
     #[serde(default = "default_true")]
     pub allow_outgoing: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub keymap_mode: KeyMapMode,
     #[serde(default)]
     pub custom_keymap: CustomKeyMap,
@@ -63,6 +65,7 @@ impl Default for AppConfig {
             listen_port: DEFAULT_LISTEN_PORT,
             overshoot_px: DEFAULT_OVERSHOOT_PX,
             allow_outgoing: true,
+            paused: false,
             keymap_mode: KeyMapMode::AltCmdSwap,
             custom_keymap: CustomKeyMap::default(),
             manual_peers: Vec::new(),

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{Manager, WindowEvent};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info};
@@ -107,6 +107,7 @@ struct AppState {
     overshoot_limit: Arc<AtomicI32>,
     allow_outgoing: Arc<AtomicBool>,
     pause_menu: Arc<std::sync::Mutex<Option<MenuItem<tauri::Wry>>>>,
+    tray_icon: Arc<std::sync::Mutex<Option<TrayIcon<tauri::Wry>>>>,
 }
 
 #[derive(Serialize)]
@@ -397,16 +398,19 @@ async fn toggle_pause(state: tauri::State<'_, AppState>) -> Result<bool, String>
         unpark_cursor();
         state.node.revoke_focus(1).await;
     }
-    if let Ok(guard) = state.pause_menu.lock() {
-        if let Some(item) = guard.as_ref() {
-            let label = if next {
-                "Resume P2P Remote"
-            } else {
-                "Pause P2P Remote"
-            };
-            let _ = item.set_text(label);
+    {
+        let mut cfg = state.config.write().await;
+        if cfg.paused != next {
+            cfg.paused = next;
+            let _ = cfg.save_to(&state.config_path);
         }
     }
+    let menu_opt = state.pause_menu.lock().ok().and_then(|g| g.clone());
+    let tray_opt = state.tray_icon.lock().ok().and_then(|g| g.clone());
+    update_tray_visuals(tray_opt.as_ref(), menu_opt.as_ref(), next, false);
+    std::thread::spawn(move || {
+        let _ = post_local_service_pause(Some(next));
+    });
     info!(paused = next, "Toggled Remote P2P pause state");
     Ok(next)
 }
@@ -541,23 +545,125 @@ fn ensure_single_instance() -> bool {
     true
 }
 
-fn build_tray_icon() -> Image<'static> {
-    if let Ok(img) = Image::from_bytes(include_bytes!("../icons/32x32.png")) {
-        return img.to_owned();
-    }
-    // Fallback 16x16 cyan-blue rounded square icon in RGBA
-    let mut rgba = Vec::with_capacity(16 * 16 * 4);
-    for y in 0..16 {
-        for x in 0..16 {
-            let border = x == 0 || x == 15 || y == 0 || y == 15;
-            if border {
-                rgba.extend_from_slice(&[15, 23, 42, 255]);
-            } else {
-                rgba.extend_from_slice(&[56, 189, 248, 255]);
+fn build_tray_icon(paused: bool) -> Image<'static> {
+    let (w, h, mut rgba) = match Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+        Ok(img) => (img.width(), img.height(), img.rgba().to_vec()),
+        Err(_) => {
+            // Fallback 32x32 cyan-blue rounded square icon in RGBA
+            let mut buf = Vec::with_capacity(32 * 32 * 4);
+            for y in 0..32 {
+                for x in 0..32 {
+                    let border = x <= 1 || x >= 30 || y <= 1 || y >= 30;
+                    if border {
+                        buf.extend_from_slice(&[15, 23, 42, 255]);
+                    } else {
+                        buf.extend_from_slice(&[56, 189, 248, 255]);
+                    }
+                }
+            }
+            (32u32, 32u32, buf)
+        }
+    };
+
+    let wf = w as f32;
+    let hf = h as f32;
+
+    if paused {
+        // Desaturate and dim base icon so disabled/paused state is immediately obvious
+        for px in rgba.chunks_exact_mut(4) {
+            let luma = 0.299 * (px[0] as f32) + 0.587 * (px[1] as f32) + 0.114 * (px[2] as f32);
+            let dimmed = (luma * 0.62).clamp(0.0, 255.0) as u8;
+            px[0] = dimmed;
+            px[1] = dimmed;
+            px[2] = dimmed;
+            px[3] = ((px[3] as f32) * 0.80).clamp(0.0, 255.0) as u8;
+        }
+
+        // Draw prominent amber circular badge with white "||" pause bars in bottom-right
+        let cx = wf - (wf * 0.27);
+        let cy = hf - (hf * 0.27);
+        let outer_r = wf * 0.26;
+        let inner_r = wf * 0.215;
+        let bar_half_h = hf * 0.115;
+        let bar_inner_x = wf * 0.03;
+        let bar_outer_x = wf * 0.105;
+
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 + 0.5) - cx;
+                let dy = (y as f32 + 0.5) - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let idx = ((y * w + x) * 4) as usize;
+                if dist <= inner_r {
+                    let in_left_bar =
+                        dx >= -bar_outer_x && dx <= -bar_inner_x && dy.abs() <= bar_half_h;
+                    let in_right_bar =
+                        dx >= bar_inner_x && dx <= bar_outer_x && dy.abs() <= bar_half_h;
+                    if in_left_bar || in_right_bar {
+                        rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    } else {
+                        rgba[idx..idx + 4].copy_from_slice(&[245, 158, 11, 255]);
+                    }
+                } else if dist <= outer_r {
+                    rgba[idx..idx + 4].copy_from_slice(&[15, 23, 42, 255]);
+                }
+            }
+        }
+    } else {
+        // Draw crisp emerald-green active indicator dot in bottom-right
+        let cx = wf - (wf * 0.21);
+        let cy = hf - (hf * 0.21);
+        let outer_r = wf * 0.19;
+        let inner_r = wf * 0.145;
+
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 + 0.5) - cx;
+                let dy = (y as f32 + 0.5) - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let idx = ((y * w + x) * 4) as usize;
+                if dist <= inner_r {
+                    rgba[idx..idx + 4].copy_from_slice(&[34, 197, 94, 255]);
+                } else if dist <= outer_r {
+                    rgba[idx..idx + 4].copy_from_slice(&[15, 23, 42, 255]);
+                }
             }
         }
     }
-    Image::new_owned(rgba, 16, 16)
+
+    Image::new_owned(rgba, w, h)
+}
+
+fn tray_pause_menu_label(paused: bool) -> &'static str {
+    if paused {
+        "▶ Resume P2P Remote (Paused)"
+    } else {
+        "⏸ Pause P2P Remote"
+    }
+}
+
+fn tray_tooltip_text(paused: bool, service_mode: bool) -> &'static str {
+    match (paused, service_mode) {
+        (true, true) => "P2P Remote — Paused (Service)",
+        (false, true) => "P2P Remote — Active (Service)",
+        (true, false) => "P2P Remote — Paused",
+        (false, false) => "P2P Remote — Active",
+    }
+}
+
+fn update_tray_visuals(
+    tray: Option<&TrayIcon<tauri::Wry>>,
+    pause_item: Option<&MenuItem<tauri::Wry>>,
+    paused: bool,
+    service_mode: bool,
+) {
+    if let Some(t) = tray {
+        let _ = t.set_icon(Some(build_tray_icon(paused)));
+        let _ = t.set_tooltip(Some(tray_tooltip_text(paused, service_mode)));
+    }
+    if let Some(item) = pause_item {
+        let _ = item.set_text(tray_pause_menu_label(paused));
+    }
 }
 
 struct TeeWriter {
@@ -619,15 +725,59 @@ fn init_logging(config_path: &std::path::Path) -> PathBuf {
     log_path
 }
 
-fn post_local_service_api(path: &str) {
-    use std::io::Write;
+fn local_service_http(method: &str, path: &str, body: Option<&str>) -> Option<String> {
+    use std::io::{Read, Write};
     let addr: SocketAddr = "127.0.0.1:51998".parse().unwrap();
-    if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:51998\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        let _ = stream.write_all(req.as_bytes());
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:51998\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
+        )
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:51998\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    };
+    stream.write_all(req.as_bytes()).ok()?;
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).ok()?;
     }
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+
+    let mut resp = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    while resp.len() < 64 * 1024 {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => resp.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&resp);
+    let (_, resp_body) = text.split_once("\r\n\r\n")?;
+    Some(resp_body.to_string())
+}
+
+fn post_local_service_api(path: &str) {
+    let _ = local_service_http("POST", path, None);
+}
+
+fn post_local_service_pause(explicit: Option<bool>) -> Option<bool> {
+    let payload = explicit.map(|p| format!(r#"{{"paused":{p}}}"#));
+    let body = local_service_http("POST", "/api/pause", payload.as_deref())?;
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    val.get("paused").and_then(|v| v.as_bool())
+}
+
+fn query_local_service_paused() -> Option<bool> {
+    let body = local_service_http("GET", "/api/state", None)?;
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    val.get("paused").and_then(|v| v.as_bool())
 }
 
 fn is_service_daemon_running() -> bool {
@@ -649,7 +799,11 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
                 let _ = win.set_focus();
             }
 
+            let initial_paused = query_local_service_paused().unwrap_or(false);
+            let service_paused = Arc::new(AtomicBool::new(initial_paused));
+
             let app_handle = app.handle().clone();
+            let clip_paused = Arc::clone(&service_paused);
             std::thread::Builder::new()
                 .name("p2premote-user-clipboard".into())
                 .spawn(move || {
@@ -671,26 +825,30 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
                     }
 
                     if let Err(e) =
-                        p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| match item
-                        {
-                            ClipboardContent::Text(txt) => {
-                                post_to_daemon(
-                                    "/api/clipboard/text",
-                                    "text/plain; charset=utf-8",
-                                    txt.as_bytes(),
-                                );
+                        p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
+                            if clip_paused.load(Ordering::Relaxed) {
+                                return;
                             }
-                            ClipboardContent::Files(paths) => {
-                                let list: Vec<String> = paths
-                                    .iter()
-                                    .map(|p| p.to_string_lossy().into_owned())
-                                    .collect();
-                                if let Ok(json) = serde_json::to_vec(&list) {
+                            match item {
+                                ClipboardContent::Text(txt) => {
                                     post_to_daemon(
-                                        "/api/clipboard/files",
-                                        "application/json",
-                                        &json,
+                                        "/api/clipboard/text",
+                                        "text/plain; charset=utf-8",
+                                        txt.as_bytes(),
                                     );
+                                }
+                                ClipboardContent::Files(paths) => {
+                                    let list: Vec<String> = paths
+                                        .iter()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .collect();
+                                    if let Ok(json) = serde_json::to_vec(&list) {
+                                        post_to_daemon(
+                                            "/api/clipboard/files",
+                                            "application/json",
+                                            &json,
+                                        );
+                                    }
                                 }
                             }
                         })
@@ -726,17 +884,28 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
                 .ok();
 
             let show = MenuItem::with_id(app, "show", "Show Control Center", true, None::<&str>)?;
-            let pause =
-                MenuItem::with_id(app, "pause", "Pause / Resume P2P Remote", true, None::<&str>)?;
+            let pause = MenuItem::with_id(
+                app,
+                "pause",
+                tray_pause_menu_label(initial_paused),
+                true,
+                None::<&str>,
+            )?;
             let panic = MenuItem::with_id(app, "panic", "Panic Reset (Local)", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Close UI (Keep Service)", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &pause, &panic, &quit])?;
 
-            TrayIconBuilder::new()
-                .icon(build_tray_icon())
-                .tooltip("P2P Remote (Service Connected)")
+            let tray_slot: Arc<std::sync::Mutex<Option<TrayIcon<tauri::Wry>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let tray_ev = Arc::clone(&tray_slot);
+            let pause_ev = pause.clone();
+            let paused_ev = Arc::clone(&service_paused);
+
+            let tray = TrayIconBuilder::new()
+                .icon(build_tray_icon(initial_paused))
+                .tooltip(tray_tooltip_text(initial_paused, true))
                 .menu(&menu)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
@@ -744,7 +913,17 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
                         }
                     }
                     "pause" => {
-                        std::thread::spawn(|| post_local_service_api("/api/pause"));
+                        let t_slot = Arc::clone(&tray_ev);
+                        let p_item = pause_ev.clone();
+                        let p_flag = Arc::clone(&paused_ev);
+                        std::thread::spawn(move || {
+                            if let Some(next) = post_local_service_pause(None) {
+                                p_flag.store(next, Ordering::Relaxed);
+                                let t = t_slot.lock().ok().and_then(|g| g.clone());
+                                update_tray_visuals(t.as_ref(), Some(&p_item), next, true);
+                                info!(paused = next, "Toggled P2P Remote Service pause state from tray");
+                            }
+                        });
                     }
                     "panic" => {
                         std::thread::spawn(|| post_local_service_api("/api/panic"));
@@ -756,6 +935,28 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
                     _ => {}
                 })
                 .build(app)?;
+
+            if let Ok(mut g) = tray_slot.lock() {
+                *g = Some(tray);
+            }
+
+            // Keep tray icon/tooltip/menu synchronized when pause is toggled from the Web UI
+            let tray_sync = Arc::clone(&tray_slot);
+            let pause_sync = pause.clone();
+            let paused_sync = Arc::clone(&service_paused);
+            std::thread::Builder::new()
+                .name("p2premote-tray-sync".into())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if let Some(remote_paused) = query_local_service_paused() {
+                        let prev = paused_sync.swap(remote_paused, Ordering::Relaxed);
+                        if prev != remote_paused {
+                            let t = tray_sync.lock().ok().and_then(|g| g.clone());
+                            update_tray_visuals(t.as_ref(), Some(&pause_sync), remote_paused, true);
+                        }
+                    }
+                })
+                .ok();
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -793,6 +994,10 @@ fn run_embedded_daemon() {
     #[derive(Deserialize)]
     struct LanguageReq {
         language: Language,
+    }
+    #[derive(Deserialize)]
+    struct PauseReq {
+        paused: bool,
     }
 
     const EMBEDDED_HTML: &str = include_str!("../../dist/index.html");
@@ -854,6 +1059,7 @@ fn run_embedded_daemon() {
         }
     };
     node.set_return_overshoot_px(cfg.overshoot_px);
+    node.set_paused(cfg.paused);
     rt.block_on(node.set_key_map(cfg.keymap_mode, cfg.custom_keymap.clone()));
     rt.block_on(node.update_local_display(local_node_init, local_rects_init));
 
@@ -1044,12 +1250,22 @@ fn run_embedded_daemon() {
                             ("200 OK", "application/json", r#"{"ok":true}"#.into())
                         }
                         ("POST", "/api/pause") => {
-                            let next = !n.is_paused();
+                            let next = serde_json::from_str::<PauseReq>(body)
+                                .map(|r| r.paused)
+                                .unwrap_or_else(|_| !n.is_paused());
                             n.set_paused(next);
                             if next {
                                 unpark_cursor();
                                 n.revoke_focus(1).await;
                             }
+                            {
+                                let mut cfg_w = c.write().await;
+                                if cfg_w.paused != next {
+                                    cfg_w.paused = next;
+                                    let _ = cfg_w.save_to(&cp);
+                                }
+                            }
+                            info!(paused = next, "Updated P2P Remote service daemon pause state");
                             ("200 OK", "application/json", format!(r#"{{"paused":{next}}}"#))
                         }
                         ("POST", "/api/language") => {
@@ -1268,8 +1484,9 @@ fn run_embedded_daemon() {
                         if dx.abs() + dy.abs() >= 20 {
                             node.preempt_if_controlled().await;
                         }
-                        if !node.is_paused()
-                            && allow_outgoing.load(Ordering::Relaxed)
+                        if node.is_paused() {
+                            outgoing_overshoot = 0;
+                        } else if allow_outgoing.load(Ordering::Relaxed)
                             && last_focus_req.elapsed() >= Duration::from_millis(200)
                         {
                             let crossing = desktop.read().await.detect_edge_crossing(
@@ -1432,6 +1649,7 @@ fn main() {
     };
     rt.block_on(node.update_local_display(local_node_init.clone(), local_rects_init));
     node.set_return_overshoot_px(cfg.overshoot_px);
+    node.set_paused(cfg.paused);
     rt.block_on(node.set_key_map(cfg.keymap_mode, cfg.custom_keymap.clone()));
 
     let config_state = Arc::new(RwLock::new(cfg.clone()));
@@ -1631,8 +1849,9 @@ fn main() {
                         if dx.abs() + dy.abs() >= 20 {
                             node_bg.preempt_if_controlled().await;
                         }
-                        if !node_bg.is_paused()
-                            && allow_outgoing_bg.load(Ordering::Relaxed)
+                        if node_bg.is_paused() {
+                            outgoing_overshoot = 0;
+                        } else if allow_outgoing_bg.load(Ordering::Relaxed)
                             && can_suppress_outgoing()
                             && last_focus_req.elapsed() >= Duration::from_millis(200)
                         {
@@ -1714,6 +1933,11 @@ fn main() {
     let pause_menu: Arc<std::sync::Mutex<Option<MenuItem<tauri::Wry>>>> =
         Arc::new(std::sync::Mutex::new(None));
     let pause_menu_setup = Arc::clone(&pause_menu);
+    let tray_icon: Arc<std::sync::Mutex<Option<TrayIcon<tauri::Wry>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tray_icon_setup = Arc::clone(&tray_icon);
+    let cfg_tray = Arc::clone(&config_state);
+    let cfg_path_tray = config_path.clone();
 
     let app_state = AppState {
         node: Arc::clone(&node),
@@ -1725,6 +1949,7 @@ fn main() {
         overshoot_limit,
         allow_outgoing,
         pause_menu,
+        tray_icon,
     };
 
     let node_panic = Arc::clone(&node);
@@ -1761,9 +1986,15 @@ fn main() {
                 })
                 .ok();
 
+            let initial_paused = node_panic.is_paused();
             let show = MenuItem::with_id(app, "show", "Show Control Center", true, None::<&str>)?;
-            let pause_item =
-                MenuItem::with_id(app, "pause", "Pause P2P Remote", true, None::<&str>)?;
+            let pause_item = MenuItem::with_id(
+                app,
+                "pause",
+                tray_pause_menu_label(initial_paused),
+                true,
+                None::<&str>,
+            )?;
             let panic = MenuItem::with_id(app, "panic", "Panic Reset (Local)", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &pause_item, &panic, &quit])?;
@@ -1773,9 +2004,12 @@ fn main() {
 
             let np = Arc::clone(&node_panic);
             let pause_item_ev = pause_item.clone();
-            TrayIconBuilder::new()
-                .icon(build_tray_icon())
-                .tooltip("P2P Remote")
+            let tray_ev = Arc::clone(&tray_icon_setup);
+            let cfg_ev = Arc::clone(&cfg_tray);
+            let cfg_path_ev = cfg_path_tray.clone();
+            let tray = TrayIconBuilder::new()
+                .icon(build_tray_icon(initial_paused))
+                .tooltip(tray_tooltip_text(initial_paused, false))
                 .menu(&menu)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
@@ -1787,19 +2021,27 @@ fn main() {
                     "pause" => {
                         let next = !np.is_paused();
                         np.set_paused(next);
-                        let label = if next {
-                            "Resume Remote P2P"
-                        } else {
-                            "Pause Remote P2P"
-                        };
-                        let _ = pause_item_ev.set_text(label);
+                        let t = tray_ev.lock().ok().and_then(|g| g.clone());
+                        update_tray_visuals(t.as_ref(), Some(&pause_item_ev), next, false);
                         if next {
                             unpark_cursor();
-                            let np2 = Arc::clone(&np);
-                            tauri::async_runtime::spawn(async move {
-                                np2.revoke_focus(1).await;
-                            });
                         }
+                        let np2 = Arc::clone(&np);
+                        let cfg2 = Arc::clone(&cfg_ev);
+                        let cfg_path2 = cfg_path_ev.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if next {
+                                np2.revoke_focus(1).await;
+                            }
+                            let mut cfg_w = cfg2.write().await;
+                            if cfg_w.paused != next {
+                                cfg_w.paused = next;
+                                let _ = cfg_w.save_to(&cfg_path2);
+                            }
+                        });
+                        std::thread::spawn(move || {
+                            let _ = post_local_service_pause(Some(next));
+                        });
                         info!(paused = next, "Toggled Remote P2P pause state from tray");
                     }
                     "panic" => {
@@ -1816,6 +2058,9 @@ fn main() {
                     _ => {}
                 })
                 .build(app)?;
+            if let Ok(mut g) = tray_icon_setup.lock() {
+                *g = Some(tray);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {

@@ -546,6 +546,9 @@ impl MeshNode {
         entry_edge: ScreenEdge,
         edge_ratio: f32,
     ) -> Result<(), NetError> {
+        if self.is_paused() {
+            return Ok(());
+        }
         let conn = self
             .peers
             .read()
@@ -580,6 +583,7 @@ impl MeshNode {
         };
         self.hook_ctrl.set_suppressed(false);
         self.injector.release_all_held();
+        *self.controlled_entry.lock().await = None;
         if let Some(peer) = target {
             if let Some(sess) = self.peers.read().await.get(&peer).cloned() {
                 let _ = send_reliable(&sess.conn, &Packet::FocusRevoke { epoch, reason }).await;
@@ -902,6 +906,9 @@ impl MeshNode {
             self.revoke_focus(1).await;
             return;
         }
+        if self.is_paused() {
+            return;
+        }
         let target = {
             let fsm = self.fsm.lock().await;
             match fsm.state {
@@ -1044,6 +1051,11 @@ impl MeshNode {
             while let Ok((mut send, mut recv)) = conn_bi.accept_bi().await {
                 let node = Arc::clone(&me_bi);
                 tokio::spawn(async move {
+                    if node.is_paused() {
+                        let _ = send.write_all(&[0x00]).await;
+                        let _ = send.finish();
+                        return;
+                    }
                     let mut len_buf = [0u8; 2];
                     if recv.read_exact(&mut len_buf).await.is_err() {
                         return;
@@ -1157,6 +1169,11 @@ impl MeshNode {
                         FocusState::Local => (false, false, None, fsm.epoch),
                     }
                 };
+                if me.is_paused() && (is_controlling || is_controlled) {
+                    warn!("Node is paused while focus active -> revoking focus to LOCAL");
+                    me.revoke_focus(1).await;
+                    continue;
+                }
                 if is_controlled && !me.injector.is_desktop_interactive() {
                     warn!("Local desktop became locked/non-interactive while CONTROLLED -> revoking focus back to peer");
                     *me.controlled_entry.lock().await = None;
@@ -1334,6 +1351,13 @@ impl MeshNode {
                 }
             }
             Packet::FocusAck { epoch, target_peer } => {
+                if self.is_paused() {
+                    warn!(?target_peer, "Ignoring FocusAck because node is paused -> revoking focus");
+                    let _ = send_reliable(conn, &Packet::FocusRevoke { epoch, reason: 1 }).await;
+                    self.fsm.lock().await.force_local();
+                    self.hook_ctrl.set_suppressed(false);
+                    return;
+                }
                 let granted = self.fsm.lock().await.on_focus_ack(target_peer, epoch);
                 if granted {
                     info!(?target_peer, "Focus ack -> CONTROLLING");
@@ -1397,6 +1421,9 @@ impl MeshNode {
                 }
             }
             Packet::MouseMove { dx, dy, .. } => {
+                if self.is_paused() {
+                    return;
+                }
                 let active = self
                     .fsm
                     .lock()
@@ -1482,6 +1509,9 @@ impl MeshNode {
             Packet::MouseButton {
                 button, pressed, ..
             } => {
+                if self.is_paused() {
+                    return;
+                }
                 let active = self
                     .fsm
                     .lock()
@@ -1492,6 +1522,9 @@ impl MeshNode {
                 }
             }
             Packet::MouseScroll { dx, dy, .. } => {
+                if self.is_paused() {
+                    return;
+                }
                 let active = self
                     .fsm
                     .lock()
@@ -1504,6 +1537,9 @@ impl MeshNode {
             Packet::KeyEvent {
                 hid_usage, pressed, ..
             } => {
+                if self.is_paused() {
+                    return;
+                }
                 let active = self
                     .fsm
                     .lock()
@@ -1525,6 +1561,9 @@ impl MeshNode {
                 }
             }
             Packet::ClipboardText { text, .. } => {
+                if self.is_paused() {
+                    return;
+                }
                 let payload = ClipboardPayload::Text(text.clone());
                 let apply = {
                     let mut guard = self.clipboard_guard.lock().await;
@@ -1540,6 +1579,9 @@ impl MeshNode {
                 }
             }
             Packet::ClipboardFilesStaged { root_names, .. } => {
+                if self.is_paused() {
+                    return;
+                }
                 let mut staged_paths = Vec::new();
                 let mut offer_items = Vec::new();
                 let base = Self::staging_dir();
@@ -2466,5 +2508,55 @@ mod tests {
         assert_eq!(std::fs::read(&s2[0]).unwrap(), b"version 2 - updated content!");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn paused_node_blocks_focus_and_clipboard_both_ways() {
+        let (mac, clip_mac, win, clip_win) = make_connected_clip_pair(0xF1).await;
+
+        // Pause Windows node
+        win.set_paused(true);
+
+        // 1. Outgoing focus from paused Windows -> must be ignored
+        win.request_focus(mac.peer_id, ScreenEdge::Left, 0.5)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(win.focus_state().await, FocusState::Local);
+        assert_eq!(mac.focus_state().await, FocusState::Local);
+
+        // 2. Incoming focus from Mac -> paused Windows must reject
+        mac.request_focus(win.peer_id, ScreenEdge::Right, 0.5)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(win.focus_state().await, FocusState::Local);
+        assert_eq!(mac.focus_state().await, FocusState::Local);
+
+        // 3. Outgoing & incoming clipboard text -> both blocked while Windows is paused
+        win.broadcast_clipboard_text("from-paused-win").await;
+        mac.broadcast_clipboard_text("from-mac-to-paused-win").await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(clip_mac.get_text(), None);
+        assert_eq!(clip_win.get_text(), None);
+
+        // 4. Resume Windows -> focus and clipboard work normally again
+        win.set_paused(false);
+        mac.broadcast_clipboard_text("after-resume").await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(clip_win.get_text().as_deref(), Some("after-resume"));
+
+        mac.request_focus(win.peer_id, ScreenEdge::Right, 0.5)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(matches!(win.focus_state().await, FocusState::Controlled { .. }));
+        assert!(matches!(mac.focus_state().await, FocusState::Controlling { .. }));
+
+        // 5. Pausing mid-session revokes active focus via watchdog
+        win.set_paused(true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(win.focus_state().await, FocusState::Local);
+        assert_eq!(mac.focus_state().await, FocusState::Local);
     }
 }

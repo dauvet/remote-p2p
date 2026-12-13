@@ -68,6 +68,11 @@ struct LanguageReq {
     language: Language,
 }
 
+#[derive(Deserialize)]
+struct PauseReq {
+    paused: bool,
+}
+
 pub fn os_label(os: OsKind) -> &'static str {
     match os {
         OsKind::Windows => "Windows",
@@ -259,11 +264,21 @@ pub fn spawn_web_ui(
                         write_http(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#).await;
                     }
                     ("POST", "/api/pause") => {
-                        let next = !node.is_paused();
+                        let next = serde_json::from_str::<PauseReq>(body)
+                            .map(|r| r.paused)
+                            .unwrap_or_else(|_| !node.is_paused());
                         node.set_paused(next);
                         if next {
                             node.revoke_focus(1).await;
                         }
+                        {
+                            let mut cfg = config.write().await;
+                            if cfg.paused != next {
+                                cfg.paused = next;
+                                let _ = cfg.save_to(&config_path);
+                            }
+                        }
+                        info!(paused = next, "Updated P2P Remote pause state via Web UI");
                         let resp = format!(r#"{{"paused":{next}}}"#);
                         write_http(&mut stream, "200 OK", "application/json", &resp).await;
                     }

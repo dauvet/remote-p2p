@@ -235,6 +235,7 @@ async fn main() {
     .expect("Failed to bind QUIC MeshNode");
 
     node.set_return_overshoot_px(cfg.overshoot_px);
+    node.set_paused(cfg.paused);
     let outgoing_overshoot_limit = Arc::new(AtomicI32::new(cfg.overshoot_px));
     let manual_peers: Vec<SocketAddr> = cfg
         .manual_peers
@@ -450,8 +451,9 @@ async fn main() {
                         node.preempt_if_controlled().await;
                     }
                     let allow_out = config_state.read().await.allow_outgoing;
-                    if !node.is_paused()
-                        && allow_out
+                    if node.is_paused() {
+                        outgoing_overshoot = 0;
+                    } else if allow_out
                         && last_focus_req.elapsed() >= Duration::from_millis(200)
                     {
                         let crossing = desktop.read().await.detect_edge_crossing(
