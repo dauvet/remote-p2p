@@ -17,10 +17,12 @@ else
 fi
 SIGN_IDENTITY="${SIGN_IDENTITY:-P2P Remote Local Dev}"
 FORCE_RESET_TCC=0
+OPEN_APP=0
 
 for arg in "$@"; do
   case "$arg" in
     --reset-tcc) FORCE_RESET_TCC=1 ;;
+    --open) OPEN_APP=1 ;;
   esac
 done
 
@@ -250,5 +252,18 @@ echo "[SUCCESS] macOS App Bundle created at:"
 echo "  $APP_DIR"
 echo "=================================================="
 echo ""
-echo "To install to /Applications, run:"
-echo "  rm -rf '/Applications/$APP_NAME' && cp -R '$APP_DIR' '/Applications/$APP_NAME'"
+
+if [ "$OPEN_APP" -eq 1 ]; then
+  echo "[--open] Installing to /Applications/$APP_NAME and launching..."
+  rm -rf "/Applications/$APP_NAME"
+  cp -R "$APP_DIR" "/Applications/$APP_NAME"
+  if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "/Applications/$APP_NAME" >/dev/null 2>&1 || true
+  fi
+  open "/Applications/$APP_NAME"
+else
+  echo "To install to /Applications and launch, run:"
+  echo "  ./build-mac-ex.sh --open"
+  echo "Or manually:"
+  echo "  rm -rf '/Applications/$APP_NAME' && cp -R '$APP_DIR' '/Applications/$APP_NAME'"
+fi

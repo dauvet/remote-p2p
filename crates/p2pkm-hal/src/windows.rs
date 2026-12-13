@@ -1347,6 +1347,15 @@ impl ClipboardProvider for WinClipboardProvider {
         if paths.is_empty() {
             return;
         }
+        // If staging a single image file (e.g. macOS screenshot PNG), precompute CF_DIB + PNG
+        // payloads before locking the OS clipboard so BOTH Windows Explorer (CF_HDROP) AND
+        // image-paste apps like MS Paint / Word / Chat (CF_DIB / PNG) work seamlessly.
+        let image_payloads = if paths.len() == 1 {
+            load_image_clipboard_payloads(&paths[0])
+        } else {
+            None
+        };
+
         let mut wide_paths: Vec<u16> = Vec::new();
         for p in paths {
             wide_paths.extend(p.to_string_lossy().encode_utf16());
@@ -1406,10 +1415,108 @@ impl ClipboardProvider for WinClipboardProvider {
                     );
                 }
             }
+            if let Some((png_opt, dib_bytes)) = image_payloads {
+                set_clipboard_raw_bytes(CF_DIB, &dib_bytes);
+                if let Some(png_bytes) = png_opt {
+                    let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+                    let png_fmt = RegisterClipboardFormatW(PCWSTR(png_name.as_ptr()));
+                    if png_fmt != 0 {
+                        set_clipboard_raw_bytes(png_fmt, &png_bytes);
+                    }
+                }
+            }
             let _ = CloseClipboard();
             LAST_SELF_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
         }
     }
+}
+
+unsafe fn set_clipboard_raw_bytes(format: u32, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) {
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            let _ = GlobalUnlock(hmem);
+            if let Err(e) = SetClipboardData(format, HANDLE(hmem.0)) {
+                tracing::warn!(
+                    format,
+                    bytes = data.len(),
+                    ?e,
+                    "WinClipboardProvider SetClipboardData failed for image format"
+                );
+            }
+        }
+    }
+}
+
+fn is_supported_image_ext(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif"
+    )
+}
+
+fn encode_rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let image_size = u32::try_from(expected).ok()?;
+    let mut dib = Vec::with_capacity(40 + expected);
+
+    // 40-byte BITMAPINFOHEADER (32bpp BI_RGB bottom-up BGRA)
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (>0 => bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&image_size.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let row_bytes = (width as usize) * 4;
+    for y in (0..height as usize).rev() {
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            dib.push(px[2]); // B
+            dib.push(px[1]); // G
+            dib.push(px[0]); // R
+            dib.push(px[3]); // A
+        }
+    }
+    Some(dib)
+}
+
+fn load_image_clipboard_payloads(path: &std::path::Path) -> Option<(Option<Vec<u8>>, Vec<u8>)> {
+    if !is_supported_image_ext(path) || !path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let dyn_img = image::load_from_memory(&raw).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let dib = encode_rgba_to_dib(rgba.width(), rgba.height(), rgba.as_raw())?;
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    let png_bytes = if is_png { Some(raw) } else { None };
+    Some((png_bytes, dib))
 }
 
 #[cfg(test)]
@@ -1452,5 +1559,21 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()), 58);
         assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 54);
         assert_eq!(&bmp[14..], &dib[..]);
+    }
+
+    #[test]
+    fn encode_rgba_to_dib_produces_valid_bottom_up_bgra() {
+        // 1x2 image: top pixel red (255,0,0,255), bottom pixel blue (0,0,255,255)
+        let rgba = [255u8, 0, 0, 255, 0, 0, 255, 255];
+        let dib = encode_rgba_to_dib(1, 2, &rgba).expect("should encode 1x2 DIB");
+        assert_eq!(dib.len(), 40 + 8);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        // Bottom-up: first pixel in DIB is bottom row (blue -> BGRA = 255,0,0,255)
+        assert_eq!(&dib[40..44], &[255, 0, 0, 255]);
+        // Second pixel in DIB is top row (red -> BGRA = 0,0,255,255)
+        assert_eq!(&dib[44..48], &[0, 0, 255, 255]);
     }
 }

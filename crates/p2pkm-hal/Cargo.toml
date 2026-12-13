@@ -22,6 +22,7 @@ windows = { version = "0.58", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_UI_Shell",
 ] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.24"
