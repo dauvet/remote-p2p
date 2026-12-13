@@ -946,11 +946,15 @@ impl MeshNode {
                 let _ = conn.send_datagram(pkt.to_bytes());
             }
             RawInputEvent::Key { hid_usage, pressed } => {
+                let mode = *self.keymap_mode.read().await;
+                let custom = self.custom_keymap.read().await;
+                let mapped =
+                    map_hid_key_with_custom(hid_usage, self.os, sess.os, mode, &custom);
                 let _ = send_reliable(
                     &conn,
                     &Packet::KeyEvent {
                         seq,
-                        hid_usage,
+                        hid_usage: mapped,
                         pressed,
                     },
                 )
@@ -1546,18 +1550,7 @@ impl MeshNode {
                     .await
                     .refresh_controlled_activity(remote_id, Instant::now());
                 if active {
-                    let source_os = self
-                        .peers
-                        .read()
-                        .await
-                        .get(&remote_id)
-                        .map(|s| s.os)
-                        .unwrap_or(self.os);
-                    let mode = *self.keymap_mode.read().await;
-                    let custom = self.custom_keymap.read().await;
-                    let mapped =
-                        map_hid_key_with_custom(hid_usage, source_os, self.os, mode, &custom);
-                    self.injector.inject_key(mapped, pressed);
+                    self.injector.inject_key(hid_usage, pressed);
                 }
             }
             Packet::ClipboardText { text, .. } => {
@@ -2558,5 +2551,99 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(win.focus_state().await, FocusState::Local);
         assert_eq!(mac.focus_state().await, FocusState::Local);
+    }
+
+    #[tokio::test]
+    async fn controller_keymap_takes_precedence_over_target_keymap() {
+        let peer_win = [0xA1u8; 16];
+        let peer_mac = [0xA2u8; 16];
+        let disp_win = PeerDisplayNode {
+            peer_id: peer_win,
+            hostname: "WIN".into(),
+            canvas_x: 0.0,
+            canvas_y: 0.0,
+            logical_w: 1920.0,
+            logical_h: 1080.0,
+            physical_w: 1920,
+            physical_h: 1080,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let disp_mac = PeerDisplayNode {
+            peer_id: peer_mac,
+            hostname: "MAC".into(),
+            canvas_x: -1512.0,
+            canvas_y: 0.0,
+            logical_w: 1512.0,
+            logical_h: 982.0,
+            physical_w: 1512,
+            physical_h: 982,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let inj_mac = MockInputHal::new();
+
+        // Windows controller chooses AltCmdSwap (Alt -> Cmd, Win -> Opt, Ctrl -> Ctrl),
+        // while Mac target still has SmartErgonomic in its local config.
+        let win = MeshNode::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_win,
+            OsKind::Windows,
+            "WIN".into(),
+            disp_win,
+            KeyMapMode::AltCmdSwap,
+            HookControl::new(),
+            MockInputHal::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mac = MeshNode::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_mac,
+            OsKind::MacOS,
+            "MAC".into(),
+            disp_mac,
+            KeyMapMode::SmartErgonomic,
+            HookControl::new(),
+            inj_mac.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        win.connect_peer(mac.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        win.request_focus(peer_mac, ScreenEdge::Right, 0.5)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Send L-Alt (0xE2), L-Ctrl (0xE0), L-Win (0xE3) from Windows
+        for hid in [0xE2u16, 0xE0, 0xE3] {
+            win.send_input_event(RawInputEvent::Key {
+                hid_usage: hid,
+                pressed: true,
+            })
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let evs = inj_mac.take_events();
+        // Alt -> Cmd (0xE3), Ctrl -> Control (0xE0), Win -> Option (0xE2)
+        assert!(evs.contains(&RawInputEvent::Key {
+            hid_usage: 0xE3,
+            pressed: true,
+        }));
+        assert!(evs.contains(&RawInputEvent::Key {
+            hid_usage: 0xE0,
+            pressed: true,
+        }));
+        assert!(evs.contains(&RawInputEvent::Key {
+            hid_usage: 0xE2,
+            pressed: true,
+        }));
     }
 }
