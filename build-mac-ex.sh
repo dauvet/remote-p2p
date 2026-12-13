@@ -7,7 +7,14 @@ cd "$ROOT_DIR"
 APP_NAME="P2P Remote.app"
 OUT_DIR="$ROOT_DIR/mac"
 APP_DIR="$OUT_DIR/$APP_NAME"
-BIN_PATH="$ROOT_DIR/apps/p2pkm-ui/src-tauri/target/release/p2premote-ui"
+BUILD_PROFILE="${BUILD_PROFILE:-release-fast}"
+if [ "$BUILD_PROFILE" = "release" ]; then
+  CARGO_PROFILE_ARGS=(--release)
+  BIN_PATH="$ROOT_DIR/apps/p2pkm-ui/src-tauri/target/release/p2premote-ui"
+else
+  CARGO_PROFILE_ARGS=(--profile "$BUILD_PROFILE")
+  BIN_PATH="$ROOT_DIR/apps/p2pkm-ui/src-tauri/target/$BUILD_PROFILE/p2premote-ui"
+fi
 SIGN_IDENTITY="${SIGN_IDENTITY:-P2P Remote Local Dev}"
 FORCE_RESET_TCC=0
 
@@ -71,8 +78,8 @@ for proc in p2premote-ui p2premote-daemon p2pkm-ui p2pkm-daemon; do
 done
 
 echo ""
-echo "[3/6] Building release binary (p2premote-ui)..."
-cargo build --release --manifest-path "$ROOT_DIR/apps/p2pkm-ui/src-tauri/Cargo.toml"
+echo "[3/6] Building binary (p2premote-ui) [profile: $BUILD_PROFILE]..."
+cargo build "${CARGO_PROFILE_ARGS[@]}" --manifest-path "$ROOT_DIR/apps/p2pkm-ui/src-tauri/Cargo.toml"
 
 if [ ! -f "$BIN_PATH" ]; then
   echo "[ERROR] Built binary not found at: $BIN_PATH"

@@ -8,7 +8,14 @@ echo ==================================================
 cd /d "%~dp0"
 set "ROOT_DIR=%CD%"
 set "OUT_DIR=%ROOT_DIR%\win"
-set "BIN_SRC=%ROOT_DIR%\apps\p2pkm-ui\src-tauri\target\release\p2premote-ui.exe"
+if not defined BUILD_PROFILE set "BUILD_PROFILE=release-fast"
+if /I "%BUILD_PROFILE%"=="release" (
+    set "CARGO_PROFILE_ARGS=--release"
+    set "BIN_SRC=%ROOT_DIR%\apps\p2pkm-ui\src-tauri\target\release\p2premote-ui.exe"
+) else (
+    set "CARGO_PROFILE_ARGS=--profile %BUILD_PROFILE%"
+    set "BIN_SRC=%ROOT_DIR%\apps\p2pkm-ui\src-tauri\target\%BUILD_PROFILE%\p2premote-ui.exe"
+)
 set "BIN_DST=%OUT_DIR%\p2premote-ui.exe"
 set "UNINSTALL_PS1=%ROOT_DIR%\scripts\uninstall-service.ps1"
 
@@ -62,8 +69,8 @@ for %%P in (p2premote-ui.exe p2premote-daemon.exe p2premote-service.exe p2pkm-ui
 timeout /t 1 /nobreak >nul
 
 echo.
-echo [3/4] Building portable release binary (p2premote-ui.exe)...
-cargo build --release --manifest-path "apps/p2pkm-ui/src-tauri/Cargo.toml"
+echo [3/4] Building portable binary (p2premote-ui.exe) [profile: %BUILD_PROFILE%]...
+cargo build %CARGO_PROFILE_ARGS% --manifest-path "apps/p2pkm-ui/src-tauri/Cargo.toml"
 if errorlevel 1 (
     echo.
     echo [ERROR] Cargo build failed!
