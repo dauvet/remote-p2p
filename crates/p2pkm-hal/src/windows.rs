@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -16,9 +17,11 @@ use windows::Win32::Graphics::Gdi::{
 const MONITORINFOF_PRIMARY: u32 = 1;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
 };
@@ -991,6 +994,7 @@ pub fn park_cursor_at(x: i32, y: i32) {
 /// No-op since we do not lock the cursor with ClipCursor.
 pub fn unpark_cursor() {}
 
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 
@@ -1045,8 +1049,12 @@ impl WinClipboardProvider {
                 WinClipboardProvider
                     .get_files()
                     .map(ClipboardContent::Files)
+            } else if let Some(text) = WinClipboardProvider.get_text() {
+                Some(ClipboardContent::Text(text))
             } else {
-                WinClipboardProvider.get_text().map(ClipboardContent::Text)
+                WinClipboardProvider
+                    .get_image_file()
+                    .map(|p| ClipboardContent::Files(vec![p]))
             };
             tracing::info!(
                 cur_seq,
@@ -1058,6 +1066,130 @@ impl WinClipboardProvider {
                 on_change(item);
             }
         }
+    }
+
+    /// Captures a clipboard image (`PNG` registered format or `CF_DIB` -> `.bmp`)
+    /// into a temporary file so screenshots (`Win+Shift+S`, `PrintScreen`) transfer cleanly.
+    fn get_image_file(&self) -> Option<PathBuf> {
+        unsafe {
+            let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+            let png_fmt = RegisterClipboardFormatW(PCWSTR(png_name.as_ptr()));
+            let has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok();
+            let has_dib = IsClipboardFormatAvailable(CF_DIB).is_ok();
+            if !has_png && !has_dib {
+                return None;
+            }
+            if let Err(e) = open_clipboard_with_retry() {
+                tracing::warn!(?e, "WinClipboardProvider::get_image_file OpenClipboard failed");
+                return None;
+            }
+            let extracted: Option<(&'static str, Vec<u8>)> = (|| {
+                let (fmt, is_png) = if has_png {
+                    (png_fmt, true)
+                } else {
+                    (CF_DIB, false)
+                };
+                let handle = GetClipboardData(fmt).ok()?;
+                let hmem = HGLOBAL(handle.0);
+                let size = GlobalSize(hmem);
+                if size == 0 || size > 64 * 1024 * 1024 {
+                    return None;
+                }
+                let ptr = GlobalLock(hmem) as *const u8;
+                if ptr.is_null() {
+                    return None;
+                }
+                let raw = std::slice::from_raw_parts(ptr, size).to_vec();
+                let _ = GlobalUnlock(hmem);
+                if is_png {
+                    Some(("png", raw))
+                } else {
+                    dib_to_bmp(&raw).map(|bmp| ("bmp", bmp))
+                }
+            })();
+            let _ = CloseClipboard();
+
+            let (ext, bytes) = extracted?;
+            let dir = std::env::temp_dir().join("p2pkm_clipboard");
+            let _ = std::fs::create_dir_all(&dir);
+            prune_old_clipboard_images(&dir, 10);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let path = dir.join(format!("screenshot_{ts}.{ext}"));
+            if std::fs::write(&path, &bytes).is_ok() {
+                Some(path)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    if header_size < 40 || (header_size as usize) > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 {
+        1u32 << bit_count
+    } else {
+        0
+    };
+    let mask_bytes = if header_size == 40 && compression == 3 {
+        12u32
+    } else {
+        0u32
+    };
+    let pixel_offset = 14u32
+        .checked_add(header_size)?
+        .checked_add(palette_entries.checked_mul(4)?)?
+        .checked_add(mask_bytes)?;
+    let file_size = 14u32.checked_add(dib.len() as u32)?;
+
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&pixel_offset.to_le_bytes());
+    out.extend_from_slice(dib);
+    Some(out)
+}
+
+fn prune_old_clipboard_images(dir: &std::path::Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file() {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(old_path);
     }
 }
 
@@ -1305,5 +1437,20 @@ mod tests {
             let (scan, ext) = hid_to_win_scancode(hid).unwrap();
             assert_eq!(win_scancode_to_hid(scan, ext), Some(hid));
         }
+    }
+
+    #[test]
+    fn dib_to_bmp_prepends_valid_bmp_header() {
+        let mut dib = vec![0u8; 44]; // 40-byte BITMAPINFOHEADER + 4-byte 1x1 32bpp pixel
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes()); // biWidth
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // biHeight
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+        let bmp = dib_to_bmp(&dib).expect("valid DIB should convert to BMP");
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()), 58);
+        assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 54);
+        assert_eq!(&bmp[14..], &dib[..]);
     }
 }

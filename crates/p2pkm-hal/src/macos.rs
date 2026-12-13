@@ -988,6 +988,12 @@ impl MacClipboardProvider {
 
             let current = if let Some(files) = Self.get_files() {
                 Some(ClipboardContent::Files(files))
+            } else if let Some(img_path) = Self.get_image_file() {
+                tracing::info!(
+                    path = %img_path.display(),
+                    "MacClipboardProvider captured clipboard image as PNG"
+                );
+                Some(ClipboardContent::Files(vec![img_path]))
             } else {
                 Self.get_text().map(ClipboardContent::Text)
             };
@@ -998,6 +1004,112 @@ impl MacClipboardProvider {
                 }
             }
         }
+    }
+
+    /// Captures a clipboard image (`public.png`, or `public.tiff` when no plain text is present)
+    /// into a temporary PNG file so it can be transferred over the file-clipboard pipeline and
+    /// pasted directly into Windows Explorer / Finder.
+    fn get_image_file(&self) -> Option<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join("p2pkm_clipboard");
+        let _ = std::fs::create_dir_all(&dir);
+        prune_old_clipboard_images(&dir, 10);
+
+        let escaped_dir = dir
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let script = format!(
+            r#"ObjC.import("Foundation");
+ObjC.import("AppKit");
+var pb = $.NSPasteboard.generalPasteboard;
+var outDir = "{escaped_dir}";
+var result = "";
+try {{
+  var pngData = pb.dataForType("public.png");
+  var hasPng = pngData && !pngData.isNil() && pngData.length > 0;
+  if (!hasPng) {{
+    var txt = pb.stringForType("public.utf8-plain-text");
+    var hasText = txt && !txt.isNil() && ObjC.unwrap(txt).length > 0;
+    if (!hasText) {{
+      var tiffData = pb.dataForType("public.tiff");
+      if (tiffData && !tiffData.isNil() && tiffData.length > 0) {{
+        var rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
+        if (rep && !rep.isNil()) {{
+          // 4 == NSBitmapImageFileTypePNG
+          pngData = rep.representationUsingTypeProperties(4, $({{}}));
+          hasPng = pngData && !pngData.isNil() && pngData.length > 0;
+        }}
+      }}
+    }}
+  }}
+  if (hasPng) {{
+    var d = new Date();
+    function pad(n) {{ return (n < 10 ? "0" : "") + n; }}
+    var ms = ("00" + d.getMilliseconds()).slice(-3);
+    var name = "screenshot_" + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate())
+      + "_" + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + "_" + ms + ".png";
+    var fullPath = outDir + "/" + name;
+    if (pngData.writeToFileAtomically(fullPath, true)) {{
+      result = fullPath;
+    }}
+  }}
+}} catch (e) {{}}
+result;"#
+        );
+        let out = match std::process::Command::new("osascript")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_CTYPE", "en_US.UTF-8")
+            .args(["-l", "JavaScript", "-e", &script])
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(?e, "MacClipboardProvider::get_image_file failed to spawn osascript");
+                return None;
+            }
+        };
+        if !out.status.success() {
+            return None;
+        }
+        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path_str.is_empty() {
+            None
+        } else {
+            let p = std::path::PathBuf::from(path_str);
+            if p.is_file() {
+                Some(p)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn prune_old_clipboard_images(dir: &std::path::Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file() {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(old_path);
     }
 }
 
