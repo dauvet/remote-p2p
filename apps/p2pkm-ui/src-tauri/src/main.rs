@@ -803,60 +803,63 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
             let service_paused = Arc::new(AtomicBool::new(initial_paused));
 
             let app_handle = app.handle().clone();
-            let clip_paused = Arc::clone(&service_paused);
-            std::thread::Builder::new()
-                .name("p2premote-user-clipboard".into())
-                .spawn(move || {
-                    fn post_to_daemon(path: &str, content_type: &str, body: &[u8]) {
-                        use std::io::Write;
-                        let Ok(mut stream) = std::net::TcpStream::connect_timeout(
-                            &"127.0.0.1:51998".parse().unwrap(),
-                            Duration::from_millis(500),
-                        ) else {
-                            return;
-                        };
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        let header = format!(
-                            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:51998\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(body);
-                    }
-
-                    if let Err(e) =
-                        p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
-                            if clip_paused.load(Ordering::Relaxed) {
+            #[cfg(target_os = "windows")]
+            {
+                let clip_paused = Arc::clone(&service_paused);
+                std::thread::Builder::new()
+                    .name("p2premote-user-clipboard".into())
+                    .spawn(move || {
+                        fn post_to_daemon(path: &str, content_type: &str, body: &[u8]) {
+                            use std::io::Write;
+                            let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                                &"127.0.0.1:51998".parse().unwrap(),
+                                Duration::from_millis(500),
+                            ) else {
                                 return;
-                            }
-                            match item {
-                                ClipboardContent::Text(txt) => {
-                                    post_to_daemon(
-                                        "/api/clipboard/text",
-                                        "text/plain; charset=utf-8",
-                                        txt.as_bytes(),
-                                    );
+                            };
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let header = format!(
+                                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:51998\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(body);
+                        }
+
+                        if let Err(e) =
+                            p2pkm_hal::windows::WinClipboardProvider::run_listener(move |item| {
+                                if clip_paused.load(Ordering::Relaxed) {
+                                    return;
                                 }
-                                ClipboardContent::Files(paths) => {
-                                    let list: Vec<String> = paths
-                                        .iter()
-                                        .map(|p| p.to_string_lossy().into_owned())
-                                        .collect();
-                                    if let Ok(json) = serde_json::to_vec(&list) {
+                                match item {
+                                    ClipboardContent::Text(txt) => {
                                         post_to_daemon(
-                                            "/api/clipboard/files",
-                                            "application/json",
-                                            &json,
+                                            "/api/clipboard/text",
+                                            "text/plain; charset=utf-8",
+                                            txt.as_bytes(),
                                         );
                                     }
+                                    ClipboardContent::Files(paths) => {
+                                        let list: Vec<String> = paths
+                                            .iter()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .collect();
+                                        if let Ok(json) = serde_json::to_vec(&list) {
+                                            post_to_daemon(
+                                                "/api/clipboard/files",
+                                                "application/json",
+                                                &json,
+                                            );
+                                        }
+                                    }
                                 }
-                            }
-                        })
-                    {
-                        error!(?e, "User-session WinClipboardProvider listener failed");
-                    }
-                })
-                .ok();
+                            })
+                        {
+                            error!(?e, "User-session WinClipboardProvider listener failed");
+                        }
+                    })
+                    .ok();
+            }
 
             std::thread::Builder::new()
                 .name("p2premote-single-instance".into())
