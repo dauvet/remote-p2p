@@ -50,6 +50,7 @@ struct ConfigUpdateReq {
     keymap_mode: KeyMapMode,
     custom_keymap: Option<CustomKeyMap>,
     allow_outgoing: Option<bool>,
+    launch_at_login: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +225,9 @@ pub fn spawn_web_ui(
                             }
                             if let Some(ao) = upd.allow_outgoing {
                                 cfg.allow_outgoing = ao;
+                            }
+                            if let Some(lal) = upd.launch_at_login {
+                                cfg.launch_at_login = lal;
                             }
                             overshoot_limit.store(cfg.overshoot_px, Ordering::Relaxed);
                             node.set_return_overshoot_px(cfg.overshoot_px);

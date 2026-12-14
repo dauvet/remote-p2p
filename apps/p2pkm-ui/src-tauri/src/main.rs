@@ -317,6 +317,104 @@ async fn get_state(state: tauri::State<'_, AppState>) -> Result<UiStateResponse,
     })
 }
 
+#[cfg(target_os = "windows")]
+fn apply_launch_at_login(enabled: bool, is_system_service: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const VALUE_NAME: &str = "P2P Remote";
+    const HKCU_RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const HKLM_RUN: &str = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    let key = if is_system_service { HKLM_RUN } else { HKCU_RUN };
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cmd_val = format!("\"{}\"", exe.display());
+        let out = std::process::Command::new("reg.exe")
+            .args(["add", key, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &cmd_val, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+    } else {
+        let _ = std::process::Command::new("reg.exe")
+            .args(["delete", key, "/v", VALUE_NAME, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if is_system_service {
+            let _ = std::process::Command::new("reg.exe")
+                .args(["delete", HKCU_RUN, "/v", VALUE_NAME, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_launch_at_login(enabled: bool, _is_system_service: bool) -> Result<(), String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+    let agents_dir = PathBuf::from(home).join("Library").join("LaunchAgents");
+    let plist_path = agents_dir.join("com.p2premote.login.plist");
+
+    if !enabled {
+        if plist_path.exists() {
+            let _ = std::fs::remove_file(&plist_path);
+        }
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&agents_dir).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app_bundle = exe
+        .ancestors()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+        .map(|p| p.to_path_buf());
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    let args_xml = if let Some(bundle) = app_bundle {
+        format!(
+            "    <string>/usr/bin/open</string>\n    <string>{}</string>",
+            xml_escape(&bundle.to_string_lossy())
+        )
+    } else {
+        format!("    <string>{}</string>", xml_escape(&exe.to_string_lossy()))
+    };
+
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.p2premote.login</string>
+  <key>ProgramArguments</key>
+  <array>
+{args_xml}
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+"#
+    );
+    std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn apply_launch_at_login(_enabled: bool, _is_system_service: bool) -> Result<(), String> {
+    Ok(())
+}
+
 #[tauri::command]
 async fn save_config(
     listen_port: u16,
@@ -324,6 +422,7 @@ async fn save_config(
     keymap_mode: KeyMapMode,
     custom_keymap: Option<CustomKeyMap>,
     allow_outgoing: Option<bool>,
+    launch_at_login: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let mut cfg = state.config.write().await;
@@ -336,6 +435,14 @@ async fn save_config(
     if let Some(ao) = allow_outgoing {
         cfg.allow_outgoing = ao;
         state.allow_outgoing.store(ao, Ordering::Relaxed);
+    }
+    if let Some(lal) = launch_at_login {
+        if cfg.launch_at_login != lal {
+            if let Err(e) = apply_launch_at_login(lal, false) {
+                error!(?e, launch_at_login = lal, "Failed to update OS launch-at-login");
+            }
+        }
+        cfg.launch_at_login = lal;
     }
     state
         .overshoot_limit
@@ -984,6 +1091,7 @@ fn run_embedded_daemon() {
         keymap_mode: KeyMapMode,
         custom_keymap: Option<CustomKeyMap>,
         allow_outgoing: Option<bool>,
+        launch_at_login: Option<bool>,
     }
     #[derive(Deserialize)]
     struct PlacementReq {
@@ -1207,6 +1315,18 @@ fn run_embedded_daemon() {
                                 if let Some(a) = upd.allow_outgoing {
                                     cfg_w.allow_outgoing = a;
                                     ao.store(a, Ordering::Relaxed);
+                                }
+                                if let Some(lal) = upd.launch_at_login {
+                                    if cfg_w.launch_at_login != lal {
+                                        if let Err(e) = apply_launch_at_login(lal, true) {
+                                            error!(
+                                                ?e,
+                                                launch_at_login = lal,
+                                                "Failed to update OS launch-at-login from service"
+                                            );
+                                        }
+                                    }
+                                    cfg_w.launch_at_login = lal;
                                 }
                                 ov.store(cfg_w.overshoot_px, Ordering::Relaxed);
                                 n.set_return_overshoot_px(cfg_w.overshoot_px);

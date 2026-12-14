@@ -38,6 +38,9 @@ for plist in \
   "$HOME/Library/LaunchAgents/"*p2premote*.plist \
   "$HOME/Library/LaunchAgents/"*p2pkm*.plist \
   "$HOME/Library/LaunchAgents/"*remotep2p*.plist; do
+  if [ "$(basename "$plist")" = "com.p2premote.login.plist" ]; then
+    continue
+  fi
   FOUND_SVC=1
   echo "  - Unloading and removing user LaunchAgent: $plist"
   launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || launchctl unload -w "$plist" 2>/dev/null || true

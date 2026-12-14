@@ -312,6 +312,13 @@
         </label>
       </div>
 
+      <div class="form-row">
+        <label class="row-inline" style="cursor:pointer; gap:8px; justify-content:flex-start;">
+          <input id="launchAtLoginCheck" type="checkbox" onchange="scheduleAutoSave()" style="width:auto;" />
+          <span id="lblLaunchAtLogin">Tự khởi động khi đăng nhập (Launch at Login)</span>
+        </label>
+      </div>
+
       <button id="saveBtn" onclick="saveConfig(false)">Lưu & Áp dụng ngay</button>
       <div id="toast" class="toast"></div>
 
@@ -368,6 +375,7 @@
         toastPaused: "Đã tạm dừng P2P Remote!",
         toastResumed: "Đã tiếp tục P2P Remote!",
         allowOutgoingLabel: "Cho phép máy này điều khiển máy khác (Outgoing Control)",
+        launchAtLoginLabel: "Tự khởi động khi đăng nhập (Launch at Login)",
         axWarning: "⚠️ Thiếu quyền Accessibility (Trợ năng): Đã khóa chiều điều khiển đi từ máy này để tránh lỗi điều khiển song song 2 máy. Hãy cấp quyền cho app trong System Settings → Privacy & Security → Accessibility rồi mở lại app.",
         axGrantBtn: "🔓 Xin quyền & Mở cài đặt Accessibility",
         toastAxOpened: "Đã mở trang Privacy & Security → Accessibility. Hãy bật quyền cho P2P Remote!",
@@ -428,6 +436,7 @@
         toastPaused: "P2P Remote paused!",
         toastResumed: "P2P Remote resumed!",
         allowOutgoingLabel: "Allow this machine to control peers (Outgoing Control)",
+        launchAtLoginLabel: "Launch at Login (Start automatically on sign-in)",
         axWarning: "⚠️ Missing Accessibility Permission: Outgoing control from this machine is locked to prevent dual-cursor mirroring. Grant Accessibility permission in System Settings → Privacy & Security → Accessibility and relaunch.",
         axGrantBtn: "🔓 Request & Open Accessibility Settings",
         toastAxOpened: "Opened Privacy & Security → Accessibility. Please enable P2P Remote!",
@@ -532,6 +541,7 @@
       document.getElementById("optCapsKeep").textContent = t.capsKeep;
       document.getElementById("addRuleBtn").textContent = t.addRule;
       document.getElementById("lblAllowOutgoing").textContent = t.allowOutgoingLabel;
+      document.getElementById("lblLaunchAtLogin").textContent = t.launchAtLoginLabel;
       document.getElementById("axWarningText").textContent = t.axWarning;
       document.getElementById("axGrantBtn").textContent = t.axGrantBtn;
       updateWinServiceUi();
@@ -712,6 +722,9 @@
         if (document.activeElement.id !== "allowOutgoingCheck" && typeof data.config.allow_outgoing === "boolean") {
           document.getElementById("allowOutgoingCheck").checked = data.config.allow_outgoing;
         }
+        if (document.activeElement.id !== "launchAtLoginCheck" && typeof data.config.launch_at_login === "boolean") {
+          document.getElementById("launchAtLoginCheck").checked = data.config.launch_at_login;
+        }
         const axBanner = document.getElementById("axWarningBanner");
         axBanner.style.display = data.accessibility_ok === false ? "flex" : "none";
         if (typeof data.service_status === "string") {
@@ -844,6 +857,7 @@
       const overshoot_px = parseInt(document.getElementById("overshootInput").value, 10) || 100;
       const keymap_mode = document.getElementById("keymapSelect").value;
       const allow_outgoing = document.getElementById("allowOutgoingCheck").checked;
+      const launch_at_login = document.getElementById("launchAtLoginCheck").checked;
       const custom_keymap = {
         win_ctrl_to_mac: document.getElementById("winCtrlToMac").value,
         win_alt_to_mac: document.getElementById("winAltToMac").value,
@@ -861,13 +875,14 @@
           overshootPx: overshoot_px,
           keymapMode: keymap_mode,
           customKeymap: custom_keymap,
-          allowOutgoing: allow_outgoing
+          allowOutgoing: allow_outgoing,
+          launchAtLogin: launch_at_login
         });
       } else {
         await fetch("/api/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ listen_port, overshoot_px, keymap_mode, custom_keymap, allow_outgoing })
+          body: JSON.stringify({ listen_port, overshoot_px, keymap_mode, custom_keymap, allow_outgoing, launch_at_login })
         });
       }
       if (!silent) showToast(t.toastSaved);

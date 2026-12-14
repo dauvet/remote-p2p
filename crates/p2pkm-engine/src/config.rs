@@ -48,6 +48,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub allow_outgoing: bool,
     #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default)]
     pub paused: bool,
     pub keymap_mode: KeyMapMode,
     #[serde(default)]
@@ -65,6 +67,7 @@ impl Default for AppConfig {
             listen_port: DEFAULT_LISTEN_PORT,
             overshoot_px: DEFAULT_OVERSHOOT_PX,
             allow_outgoing: true,
+            launch_at_login: false,
             paused: false,
             keymap_mode: KeyMapMode::AltCmdSwap,
             custom_keymap: CustomKeyMap::default(),
