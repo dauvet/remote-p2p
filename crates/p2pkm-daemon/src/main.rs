@@ -2,7 +2,7 @@ mod web_ui;
 
 use p2pkm_engine::{AppConfig, PeerDisplayNode, VirtualDesktop};
 use p2pkm_hal::{ClipboardContent, ClipboardProvider, HookControl, InputInjector, RawInputEvent};
-use p2pkm_net::{FocusState, MdnsDiscovery, MeshNode};
+use p2pkm_net::{MdnsDiscovery, MeshNode};
 use p2pkm_proto::{OsKind, PeerId};
 use rtrb::RingBuffer;
 use std::net::SocketAddr;
@@ -236,6 +236,8 @@ async fn main() {
 
     node.set_return_overshoot_px(cfg.overshoot_px);
     node.set_paused(cfg.paused);
+    node.set_mouse_speed(cfg.mouse_speed, cfg.adaptive_mouse_speed)
+        .await;
     let outgoing_overshoot_limit = Arc::new(AtomicI32::new(cfg.overshoot_px));
     let manual_peers: Vec<SocketAddr> = cfg
         .manual_peers
@@ -307,6 +309,12 @@ async fn main() {
         while let Some(peer) = rx_peers.recv().await {
             info!(hostname = %peer.hostname, addr = %peer.addr, "Discovered peer via mDNS");
             node_conn.register_peer_addr(peer.peer_id, peer.addr).await;
+            if node_conn
+                .is_peer_connected_at(&peer.peer_id, peer.addr)
+                .await
+            {
+                continue;
+            }
             if let Err(e) = node_conn.connect_peer(peer.addr).await {
                 error!(?e, "Failed to connect to peer (will auto-retry)");
                 continue;
@@ -384,18 +392,18 @@ async fn main() {
         })
         .expect("Failed to spawn OS hook thread");
 
-    const MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
+    const MIN_MOVE_SEND_GAP: Duration = Duration::from_micros(750);
     let mut was_suppressed = false;
     let mut last_focus_req = std::time::Instant::now() - Duration::from_secs(1);
     let mut last_sync = std::time::Instant::now() - Duration::from_secs(5);
-    let mut last_move_sent = std::time::Instant::now() - MOVE_COALESCE_INTERVAL;
+    let mut last_move_sent = std::time::Instant::now() - MIN_MOVE_SEND_GAP;
     let mut outgoing_overshoot: i32 = 0;
     let mut pending_move: Option<(i32, i32)> = None;
     let mut pending_scroll: Option<(i32, i32)> = None;
 
     loop {
         let wait_dur = if pending_move.is_some() {
-            MOVE_COALESCE_INTERVAL.saturating_sub(last_move_sent.elapsed())
+            MIN_MOVE_SEND_GAP.saturating_sub(last_move_sent.elapsed())
         } else {
             Duration::from_millis(16)
         };
@@ -486,17 +494,20 @@ async fn main() {
                 other => {
                     if let Some((dx, dy)) = pending_move.take() {
                         if dx != 0 || dy != 0 {
-                            node.send_input_event(RawInputEvent::MouseMove {
-                                dx,
-                                dy,
-                                abs_x: 0,
-                                abs_y: 0,
-                            })
-                            .await;
+                            if !node.send_mouse_move_fast(dx, dy) {
+                                node.send_input_event(RawInputEvent::MouseMove {
+                                    dx,
+                                    dy,
+                                    abs_x: 0,
+                                    abs_y: 0,
+                                })
+                                .await;
+                            }
+                            last_move_sent = std::time::Instant::now();
                         }
                     }
                     if let Some((dx, dy)) = pending_scroll.take() {
-                        if dx != 0 || dy != 0 {
+                        if (dx != 0 || dy != 0) && !node.send_mouse_scroll_fast(dx, dy) {
                             node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
                                 .await;
                         }
@@ -506,21 +517,23 @@ async fn main() {
             }
         }
         if let Some((dx, dy)) = pending_scroll.take() {
-            if dx != 0 || dy != 0 {
+            if (dx != 0 || dy != 0) && !node.send_mouse_scroll_fast(dx, dy) {
                 node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
                     .await;
             }
         }
-        if last_move_sent.elapsed() >= MOVE_COALESCE_INTERVAL {
+        if last_move_sent.elapsed() >= MIN_MOVE_SEND_GAP {
             if let Some((dx, dy)) = pending_move.take() {
                 if dx != 0 || dy != 0 {
-                    node.send_input_event(RawInputEvent::MouseMove {
-                        dx,
-                        dy,
-                        abs_x: 0,
-                        abs_y: 0,
-                    })
-                    .await;
+                    if !node.send_mouse_move_fast(dx, dy) {
+                        node.send_input_event(RawInputEvent::MouseMove {
+                            dx,
+                            dy,
+                            abs_x: 0,
+                            abs_y: 0,
+                        })
+                        .await;
+                    }
                     last_move_sent = std::time::Instant::now();
                 }
             }

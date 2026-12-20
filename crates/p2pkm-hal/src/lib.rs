@@ -1,5 +1,5 @@
 use p2pkm_proto::MouseButton;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -55,6 +55,8 @@ pub struct HookControl {
     pub suppress_local: AtomicBool,
     /// True when emergency panic hotkey was triggered.
     pub panic_triggered: AtomicBool,
+    /// IEEE-754 f64 bits for outgoing remote pointer speed/DPI multiplier (default 1.0).
+    mouse_scale_bits: AtomicU64,
     /// Lock-free optional callback invoked by OS hooks to wake the async input loop immediately
     /// without waiting for OS timer coalescing / App Nap sleep intervals.
     waker: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -65,8 +67,25 @@ impl HookControl {
         Arc::new(Self {
             suppress_local: AtomicBool::new(false),
             panic_triggered: AtomicBool::new(false),
+            mouse_scale_bits: AtomicU64::new(1.0_f64.to_bits()),
             waker: std::sync::OnceLock::new(),
         })
+    }
+
+    #[inline(always)]
+    pub fn set_mouse_scale(&self, scale: f64) {
+        let clamped = if scale.is_finite() {
+            scale.clamp(0.25, 6.0)
+        } else {
+            1.0
+        };
+        self.mouse_scale_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn mouse_scale(&self) -> f64 {
+        f64::from_bits(self.mouse_scale_bits.load(Ordering::Relaxed))
     }
 
     pub fn set_waker<F: Fn() + Send + Sync + 'static>(&self, f: F) {
@@ -112,6 +131,9 @@ pub trait InputInjector: Send + Sync {
     fn is_desktop_interactive(&self) -> bool {
         true
     }
+    /// Non-blocking background tick (called every ~100ms by lease watchdog) to refresh cached
+    /// OS desktop accessibility & cursor coordinates off the hot datagram path.
+    fn poll_desktop_health(&self) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

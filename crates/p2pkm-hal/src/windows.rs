@@ -55,6 +55,8 @@ struct HookState {
     ctrl: Arc<HookControl>,
     prod: Producer<RawInputEvent>,
     last_pt: Option<(i32, i32)>,
+    rem_x: f64,
+    rem_y: f64,
 }
 
 thread_local! {
@@ -207,26 +209,44 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 let msg = wparam.0 as u32;
                 match msg {
                     WM_MOUSEMOVE => {
-                        let (dx, dy) = if suppress {
-                            if let Some((cx, cy)) = get_cursor_pos() {
+                        if suppress {
+                            let (rdx, rdy) = if let Some((cx, cy)) = get_cursor_pos() {
                                 (info.pt.x - cx, info.pt.y - cy)
                             } else {
                                 (0, 0)
+                            };
+                            let scale = st.ctrl.mouse_scale();
+                            let total_x = (rdx as f64) * scale + st.rem_x;
+                            let total_y = (rdy as f64) * scale + st.rem_y;
+                            let dx = total_x.trunc() as i32;
+                            let dy = total_y.trunc() as i32;
+                            st.rem_x = total_x - (dx as f64);
+                            st.rem_y = total_y - (dy as f64);
+                            if dx != 0 || dy != 0 {
+                                let _ = st.prod.push(RawInputEvent::MouseMove {
+                                    dx,
+                                    dy,
+                                    abs_x: info.pt.x,
+                                    abs_y: info.pt.y,
+                                });
+                                st.ctrl.notify_input();
                             }
+                            return;
                         } else {
-                            let d = match st.last_pt {
+                            st.rem_x = 0.0;
+                            st.rem_y = 0.0;
+                            let (dx, dy) = match st.last_pt {
                                 Some((lx, ly)) => (info.pt.x - lx, info.pt.y - ly),
                                 None => (0, 0),
                             };
                             st.last_pt = Some((info.pt.x, info.pt.y));
-                            d
-                        };
-                        let _ = st.prod.push(RawInputEvent::MouseMove {
-                            dx,
-                            dy,
-                            abs_x: info.pt.x,
-                            abs_y: info.pt.y,
-                        });
+                            let _ = st.prod.push(RawInputEvent::MouseMove {
+                                dx,
+                                dy,
+                                abs_x: info.pt.x,
+                                abs_y: info.pt.y,
+                            });
+                        }
                     }
                     WM_LBUTTONDOWN | WM_LBUTTONUP => {
                         let _ = st.prod.push(RawInputEvent::MouseButton {
@@ -339,6 +359,8 @@ pub fn run_hook_loop(ctrl: Arc<HookControl>, prod: Producer<RawInputEvent>) -> R
             ctrl,
             prod,
             last_pt: get_cursor_pos(),
+            rem_x: 0.0,
+            rem_y: 0.0,
         });
     });
 
@@ -385,6 +407,40 @@ enum InjectorCmd {
     RefreshInteractive,
 }
 
+#[inline]
+fn clamp_to_win_displays(
+    x: i32,
+    y: i32,
+    displays: &[DisplayInfo],
+    fallback_vbounds: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    if displays.is_empty() {
+        let (min_x, min_y, max_x, max_y) = fallback_vbounds;
+        return (x.clamp(min_x, max_x.max(min_x)), y.clamp(min_y, max_y.max(min_y)));
+    }
+    let mut best = (x, y);
+    let mut best_dist = i64::MAX;
+    for d in displays {
+        let min_x = d.x;
+        let min_y = d.y;
+        let max_x = (d.x + d.width as i32 - 1).max(min_x);
+        let max_y = (d.y + d.height as i32 - 1).max(min_y);
+        let cx = x.clamp(min_x, max_x);
+        let cy = y.clamp(min_y, max_y);
+        if cx == x && cy == y {
+            return (x, y);
+        }
+        let dx = (cx - x) as i64;
+        let dy = (cy - y) as i64;
+        let dist = dx * dx + dy * dy;
+        if dist < best_dist {
+            best_dist = dist;
+            best = (cx, cy);
+        }
+    }
+    best
+}
+
 pub struct WinInputInjector {
     held_keys: Mutex<HashSet<u16>>,
     held_buttons: Mutex<HashSet<MouseButton>>,
@@ -392,6 +448,7 @@ pub struct WinInputInjector {
     tx: Mutex<std::sync::mpsc::Sender<InjectorCmd>>,
     desktop_interactive: Arc<AtomicBool>,
     cached_cursor: Arc<AtomicI64>,
+    virtual_bounds: Arc<Mutex<((i32, i32, i32, i32), Vec<DisplayInfo>)>>,
 }
 
 #[inline]
@@ -441,9 +498,19 @@ impl WinInputInjector {
                 .map(|(x, y)| pack_cursor_pos(x, y))
                 .unwrap_or(CURSOR_POS_UNKNOWN),
         ));
+        let initial_vbounds = unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            (vx, vy, vx + vw - 1, vy + vh - 1)
+        };
+        let initial_displays = enumerate_displays().unwrap_or_default();
+        let virtual_bounds = Arc::new(Mutex::new((initial_vbounds, initial_displays)));
         let interactive_bg = Arc::clone(&desktop_interactive);
         let cursor_bg = Arc::clone(&cached_cursor);
         let button_held_bg = Arc::clone(&button_held);
+        let vbounds_bg = Arc::clone(&virtual_bounds);
         std::thread::Builder::new()
             .name("p2premote-win-injector".into())
             .spawn(move || {
@@ -456,10 +523,10 @@ impl WinInputInjector {
                 let mut pending_cmd: Option<InjectorCmd> = None;
                 let mut last_drag_send =
                     std::time::Instant::now() - std::time::Duration::from_millis(20);
-                // Windows 10/11 DWM modal window-drag loops (WM_MOVING) stutter when fed
-                // >125Hz SendInput floods. Pacing drags to 8ms (~125Hz) while coalescing
-                // every pixel keeps drags silky-smooth with 0 lost motion.
-                const DRAG_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
+                // Smooth 3ms (~333Hz) pacing ONLY while a mouse button is held so Win11 DWM
+                // modal window-drag loops never overflow while keeping drag latency imperceptible (<3ms).
+                // Normal pointer movement (no button held) runs with 0ms delay!
+                const DRAG_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(3);
                 loop {
                     let cmd = match pending_cmd.take() {
                         Some(c) => c,
@@ -533,7 +600,7 @@ impl WinInputInjector {
                                         if let Some((cx, cy)) = get_cursor_pos() {
                                             cursor_bg.store(
                                                 pack_cursor_pos(cx, cy),
-                                                Ordering::Relaxed,
+                                                Ordering::Release,
                                             );
                                         }
                                     }
@@ -610,6 +677,13 @@ impl WinInputInjector {
                             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
                             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
                             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                            let fresh_disps = enumerate_displays().unwrap_or_default();
+                            if let Ok(mut vb) = vbounds_bg.lock() {
+                                vb.0 = (vx, vy, vx + vw - 1, vy + vh - 1);
+                                if !fresh_disps.is_empty() {
+                                    vb.1 = fresh_disps;
+                                }
+                            }
                             let norm_x = (((x - vx) as f64 / vw as f64) * 65535.0).round() as i32;
                             let norm_y = (((y - vy) as f64 / vh as f64) * 65535.0).round() as i32;
                             let input = INPUT {
@@ -635,27 +709,50 @@ impl WinInputInjector {
                                 let _ = SetCursorPos(x, y);
                             }
                             if let Some((cx, cy)) = get_cursor_pos() {
-                                cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Relaxed);
+                                cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Release);
                             }
                         },
                         InjectorCmd::RefreshInteractive => {
+                            let mut last_disps_refresh = false;
+                            unsafe {
+                                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                                let new_b = (vx, vy, vx + vw - 1, vy + vh - 1);
+                                if let Ok(mut vb) = vbounds_bg.lock() {
+                                    if vb.0 != new_b || vb.1.is_empty() {
+                                        vb.0 = new_b;
+                                        last_disps_refresh = true;
+                                    }
+                                }
+                            }
+                            if last_disps_refresh {
+                                if let Ok(fresh) = enumerate_displays() {
+                                    if !fresh.is_empty() {
+                                        if let Ok(mut vb) = vbounds_bg.lock() {
+                                            vb.1 = fresh;
+                                        }
+                                    }
+                                }
+                            }
                             let denied = send_denied_until
                                 .map(|until| std::time::Instant::now() < until)
                                 .unwrap_or(false);
                             let ok = if denied {
                                 false
                             } else if let Some((cx, cy)) = get_cursor_pos() {
-                                cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Relaxed);
+                                cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Release);
                                 true
                             } else if attach_thread_to_active_input_desktop().is_ok() {
                                 if let Some((cx, cy)) = get_cursor_pos() {
-                                    cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Relaxed);
+                                    cursor_bg.store(pack_cursor_pos(cx, cy), Ordering::Release);
                                 }
                                 true
                             } else {
                                 false
                             };
-                            interactive_bg.store(ok, Ordering::Relaxed);
+                            interactive_bg.store(ok, Ordering::Release);
                         }
                     }
                 }
@@ -669,6 +766,7 @@ impl WinInputInjector {
             tx: Mutex::new(tx),
             desktop_interactive,
             cached_cursor,
+            virtual_bounds,
         })
     }
 
@@ -681,10 +779,26 @@ impl WinInputInjector {
 
 impl InputInjector for WinInputInjector {
     fn inject_mouse_move(&self, dx: i32, dy: i32) {
+        // Optimistically advance the cached atomic cursor position (clamped to actual per-monitor
+        // display rects so L-shaped multi-monitor edges clamp identically to the Windows kernel)
+        // with zero Win32 GetCursorPos syscalls on Tokio threads.
+        if let Some((px, py)) = unpack_cursor_pos(self.cached_cursor.load(Ordering::Acquire)) {
+            let tx = px.saturating_add(dx);
+            let ty = py.saturating_add(dy);
+            let (nx, ny) = if let Ok(vb) = self.virtual_bounds.lock() {
+                clamp_to_win_displays(tx, ty, &vb.1, vb.0)
+            } else {
+                (tx, ty)
+            };
+            self.cached_cursor
+                .store(pack_cursor_pos(nx, ny), Ordering::Release);
+        }
         self.send_cmd(InjectorCmd::MouseMove(dx, dy));
     }
 
     fn inject_mouse_abs(&self, x: i32, y: i32) {
+        self.cached_cursor
+            .store(pack_cursor_pos(x, y), Ordering::Release);
         self.send_cmd(InjectorCmd::MoveAbs(x, y));
     }
 
@@ -777,26 +891,26 @@ impl InputInjector for WinInputInjector {
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
-        // Fast path (<1us, zero channel hops) on the Default desktop.
-        // Falls back to the injector thread's cached atomic position on Winlogon Lock Screen.
+        // Zero-syscall lock-free atomic read (<1ns) on the hot datagram path;
+        // kept continuously fresh by optimistic move updates + post-SendInput GetCursorPos.
+        if let Some(pos) = unpack_cursor_pos(self.cached_cursor.load(Ordering::Acquire)) {
+            return Some(pos);
+        }
         if let Some(pos) = get_cursor_pos() {
             self.cached_cursor
-                .store(pack_cursor_pos(pos.0, pos.1), Ordering::Relaxed);
+                .store(pack_cursor_pos(pos.0, pos.1), Ordering::Release);
             Some(pos)
         } else {
-            unpack_cursor_pos(self.cached_cursor.load(Ordering::Relaxed))
+            None
         }
     }
 
     fn is_desktop_interactive(&self) -> bool {
-        // Fast lock-free path on Default desktop: GetCursorPos succeeds directly.
-        if get_cursor_pos().is_some() {
-            return self.desktop_interactive.load(Ordering::Relaxed);
-        }
-        // Calling thread cannot see cursor (e.g. Lock Screen / Winlogon): ask injector thread
-        // to refresh asynchronously without ever blocking the Tokio worker thread.
+        self.desktop_interactive.load(Ordering::Acquire)
+    }
+
+    fn poll_desktop_health(&self) {
         self.send_cmd(InjectorCmd::RefreshInteractive);
-        self.desktop_interactive.load(Ordering::Relaxed)
     }
 }
 

@@ -52,8 +52,13 @@ extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetIntegerValueField(event: RawCGEventRef, field: u32) -> i64;
+    fn CGEventGetDoubleValueField(event: RawCGEventRef, field: u32) -> f64;
     fn CGEventGetFlags(event: RawCGEventRef) -> u64;
     fn CGEventGetLocation(event: RawCGEventRef) -> CGPoint;
+}
+
+extern "C" {
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -209,9 +214,17 @@ pub fn enumerate_displays() -> Result<Vec<DisplayInfo>, HalError> {
     Ok(out)
 }
 
+struct TapState {
+    prod: Producer<RawInputEvent>,
+    rem_x: f64,
+    rem_y: f64,
+}
+
 struct TapContext {
     ctrl: Arc<HookControl>,
-    prod: Mutex<Producer<RawInputEvent>>,
+    tap_ref: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
+    /// Accessed exclusively on the dedicated `CFRunLoop` thread running `event_tap_callback`.
+    state: std::cell::UnsafeCell<TapState>,
 }
 
 extern "C" fn event_tap_callback(
@@ -224,15 +237,26 @@ extern "C" fn event_tap_callback(
         return event;
     }
     let ctx = unsafe { &*(user_info as *const TapContext) };
+    let st = unsafe { &mut *ctx.state.get() };
 
     // kCGEventTapDisabledByTimeout (0xFFFFFFFE) | kCGEventTapDisabledByUserInput (0xFFFFFFFF)
     if event_type == 0xFFFF_FFFE || event_type == 0xFFFF_FFFF {
-        tracing::warn!(event_type, "macOS CGEventTap disabled -> triggering panic reset & unpark");
+        let tap = ctx.tap_ref.load(std::sync::atomic::Ordering::Relaxed);
+        if !tap.is_null() {
+            unsafe {
+                CGEventTapEnable(tap as CFMachPortRef, true);
+            }
+        }
+        st.rem_x = 0.0;
+        st.rem_y = 0.0;
+        tracing::warn!(
+            event_type,
+            "macOS CGEventTap disabled -> re-enabled tap & triggering safe local recovery"
+        );
         ctx.ctrl.trigger_panic();
         unpark_cursor();
-        if let Ok(mut p) = ctx.prod.try_lock() {
-            let _ = p.push(RawInputEvent::PanicHotkey);
-        }
+        let _ = st.prod.push(RawInputEvent::PanicHotkey);
+        ctx.ctrl.notify_input();
         return event;
     }
 
@@ -251,11 +275,12 @@ extern "C" fn event_tap_callback(
             | CGEventFlags::CGEventFlagControl;
         if keycode == 0x35 && flags.contains(panic_mods) {
             tracing::warn!("macOS emergency panic hotkey pressed -> unparking cursor");
+            st.rem_x = 0.0;
+            st.rem_y = 0.0;
             ctx.ctrl.trigger_panic();
             unpark_cursor();
-            if let Ok(mut p) = ctx.prod.try_lock() {
-                let _ = p.push(RawInputEvent::PanicHotkey);
-            }
+            let _ = st.prod.push(RawInputEvent::PanicHotkey);
+            ctx.ctrl.notify_input();
             return event;
         }
     }
@@ -263,18 +288,43 @@ extern "C" fn event_tap_callback(
     let mut pass_through_modifier_up = false;
     let mut pushed = false;
     let suppressed = ctx.ctrl.is_suppressed();
-    if let Ok(mut p) = ctx.prod.try_lock() {
-        match event_type {
-            // MouseMoved (5), LeftMouseDragged (6), RightMouseDragged (7), OtherMouseDragged (27)
-            5 | 6 | 7 | 27 => {
-                let dx =
-                    unsafe { CGEventGetIntegerValueField(event, EventField::MOUSE_EVENT_DELTA_X) }
-                        as i32;
-                let dy =
-                    unsafe { CGEventGetIntegerValueField(event, EventField::MOUSE_EVENT_DELTA_Y) }
-                        as i32;
+    if !suppressed {
+        st.rem_x = 0.0;
+        st.rem_y = 0.0;
+    }
+
+    match event_type {
+        // MouseMoved (5), LeftMouseDragged (6), RightMouseDragged (7), OtherMouseDragged (27)
+        5 | 6 | 7 | 27 => {
+            let raw_dx =
+                unsafe { CGEventGetDoubleValueField(event, EventField::MOUSE_EVENT_DELTA_X) };
+            let raw_dy =
+                unsafe { CGEventGetDoubleValueField(event, EventField::MOUSE_EVENT_DELTA_Y) };
+            if suppressed {
+                let scale = ctx.ctrl.mouse_scale();
+                let total_x = raw_dx * scale + st.rem_x;
+                let total_y = raw_dy * scale + st.rem_y;
+                let dx = total_x.trunc() as i32;
+                let dy = total_y.trunc() as i32;
+                st.rem_x = total_x - (dx as f64);
+                st.rem_y = total_y - (dy as f64);
+                if dx != 0 || dy != 0 {
+                    pushed = st
+                        .prod
+                        .push(RawInputEvent::MouseMove {
+                            dx,
+                            dy,
+                            abs_x: 0,
+                            abs_y: 0,
+                        })
+                        .is_ok();
+                }
+            } else {
+                let dx = raw_dx.round() as i32;
+                let dy = raw_dy.round() as i32;
                 let loc = unsafe { CGEventGetLocation(event) };
-                pushed = p
+                pushed = st
+                    .prod
                     .push(RawInputEvent::MouseMove {
                         dx,
                         dy,
@@ -283,67 +333,55 @@ extern "C" fn event_tap_callback(
                     })
                     .is_ok();
             }
-            // LeftMouseDown (1), LeftMouseUp (2)
-            1 | 2 => {
-                pushed = p
-                    .push(RawInputEvent::MouseButton {
-                        button: MouseButton::Left,
-                        pressed: event_type == 1,
-                    })
-                    .is_ok();
-            }
-            // RightMouseDown (3), RightMouseUp (4)
-            3 | 4 => {
-                pushed = p
-                    .push(RawInputEvent::MouseButton {
-                        button: MouseButton::Right,
-                        pressed: event_type == 3,
-                    })
-                    .is_ok();
-            }
-            // OtherMouseDown (25), OtherMouseUp (26)
-            25 | 26 => {
-                pushed = p
-                    .push(RawInputEvent::MouseButton {
-                        button: MouseButton::Middle,
-                        pressed: event_type == 25,
-                    })
-                    .is_ok();
-            }
-            // ScrollWheel (22)
-            22 if suppressed => {
-                const CG_SCROLL_EVENT_IS_CONTINUOUS: u32 = 88;
-                const CG_SCROLL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
-                const CG_SCROLL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
-                // Normalize to Windows WHEEL_DELTA units (120 = 1 standard scroll notch)
-                // so Mac -> Windows scrolling has full native responsiveness instead of 1/120th notches.
-                let is_continuous =
-                    unsafe { CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_IS_CONTINUOUS) }
-                        != 0;
-                let (dx, dy) = if is_continuous {
-                    let py = unsafe {
-                        CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_POINT_DELTA_AXIS_1)
-                    } as i32;
-                    let px = unsafe {
-                        CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_POINT_DELTA_AXIS_2)
-                    } as i32;
-                    if px != 0 || py != 0 {
-                        (px.saturating_mul(4), py.saturating_mul(4))
-                    } else {
-                        let ly = unsafe {
-                            CGEventGetIntegerValueField(
-                                event,
-                                EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
-                            )
-                        } as i32;
-                        let lx = unsafe {
-                            CGEventGetIntegerValueField(
-                                event,
-                                EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
-                            )
-                        } as i32;
-                        (lx.saturating_mul(40), ly.saturating_mul(40))
-                    }
+        }
+        // LeftMouseDown (1), LeftMouseUp (2)
+        1 | 2 => {
+            pushed = st
+                .prod
+                .push(RawInputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: event_type == 1,
+                })
+                .is_ok();
+        }
+        // RightMouseDown (3), RightMouseUp (4)
+        3 | 4 => {
+            pushed = st
+                .prod
+                .push(RawInputEvent::MouseButton {
+                    button: MouseButton::Right,
+                    pressed: event_type == 3,
+                })
+                .is_ok();
+        }
+        // OtherMouseDown (25), OtherMouseUp (26)
+        25 | 26 => {
+            pushed = st
+                .prod
+                .push(RawInputEvent::MouseButton {
+                    button: MouseButton::Middle,
+                    pressed: event_type == 25,
+                })
+                .is_ok();
+        }
+        // ScrollWheel (22)
+        22 if suppressed => {
+            const CG_SCROLL_EVENT_IS_CONTINUOUS: u32 = 88;
+            const CG_SCROLL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
+            const CG_SCROLL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
+            // Normalize to Windows WHEEL_DELTA units (120 = 1 standard scroll notch)
+            // so Mac -> Windows scrolling has full native responsiveness instead of 1/120th notches.
+            let is_continuous =
+                unsafe { CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_IS_CONTINUOUS) } != 0;
+            let (dx, dy) = if is_continuous {
+                let py = unsafe {
+                    CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_POINT_DELTA_AXIS_1)
+                } as i32;
+                let px = unsafe {
+                    CGEventGetIntegerValueField(event, CG_SCROLL_EVENT_POINT_DELTA_AXIS_2)
+                } as i32;
+                if px != 0 || py != 0 {
+                    (px.saturating_mul(4), py.saturating_mul(4))
                 } else {
                     let ly = unsafe {
                         CGEventGetIntegerValueField(
@@ -357,54 +395,64 @@ extern "C" fn event_tap_callback(
                             EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
                         )
                     } as i32;
-                    (lx.saturating_mul(120), ly.saturating_mul(120))
-                };
-                if dx != 0 || dy != 0 {
-                    pushed = p.push(RawInputEvent::MouseScroll { dx, dy }).is_ok();
+                    (lx.saturating_mul(40), ly.saturating_mul(40))
                 }
+            } else {
+                let ly = unsafe {
+                    CGEventGetIntegerValueField(event, EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1)
+                } as i32;
+                let lx = unsafe {
+                    CGEventGetIntegerValueField(event, EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2)
+                } as i32;
+                (lx.saturating_mul(120), ly.saturating_mul(120))
+            };
+            if dx != 0 || dy != 0 {
+                pushed = st.prod.push(RawInputEvent::MouseScroll { dx, dy }).is_ok();
             }
-            // KeyDown (10), KeyUp (11)
-            10 | 11 if suppressed => {
-                let kc = unsafe {
-                    CGEventGetIntegerValueField(event, EventField::KEYBOARD_EVENT_KEYCODE)
-                } as u16;
-                if let Some(hid) = mac_keycode_to_hid(kc) {
-                    pushed = p
-                        .push(RawInputEvent::Key {
-                            hid_usage: hid,
-                            pressed: event_type == 10,
-                        })
-                        .is_ok();
-                }
-            }
-            // FlagsChanged (12) — Shift, Control, Option, Command, CapsLock
-            12 if suppressed => {
-                let kc = unsafe {
-                    CGEventGetIntegerValueField(event, EventField::KEYBOARD_EVENT_KEYCODE)
-                } as u16;
-                let flags = CGEventFlags::from_bits_truncate(unsafe { CGEventGetFlags(event) });
-                let pressed_opt = match kc {
-                    0x38 | 0x3C => Some(flags.contains(CGEventFlags::CGEventFlagShift)),
-                    0x3B | 0x3E => Some(flags.contains(CGEventFlags::CGEventFlagControl)),
-                    0x3A | 0x3D => Some(flags.contains(CGEventFlags::CGEventFlagAlternate)),
-                    0x37 | 0x36 => Some(flags.contains(CGEventFlags::CGEventFlagCommand)),
-                    0x39 => Some(flags.contains(CGEventFlags::CGEventFlagAlphaShift)),
-                    _ => None,
-                };
-                if let (Some(hid), Some(pressed)) = (mac_keycode_to_hid(kc), pressed_opt) {
-                    pushed = p
-                        .push(RawInputEvent::Key {
-                            hid_usage: hid,
-                            pressed,
-                        })
-                        .is_ok();
-                    if !pressed {
-                        pass_through_modifier_up = true;
-                    }
-                }
-            }
-            _ => {}
         }
+        // KeyDown (10), KeyUp (11)
+        10 | 11 if suppressed => {
+            let kc = unsafe {
+                CGEventGetIntegerValueField(event, EventField::KEYBOARD_EVENT_KEYCODE)
+            } as u16;
+            if let Some(hid) = mac_keycode_to_hid(kc) {
+                pushed = st
+                    .prod
+                    .push(RawInputEvent::Key {
+                        hid_usage: hid,
+                        pressed: event_type == 10,
+                    })
+                    .is_ok();
+            }
+        }
+        // FlagsChanged (12) — Shift, Control, Option, Command, CapsLock
+        12 if suppressed => {
+            let kc = unsafe {
+                CGEventGetIntegerValueField(event, EventField::KEYBOARD_EVENT_KEYCODE)
+            } as u16;
+            let flags = CGEventFlags::from_bits_truncate(unsafe { CGEventGetFlags(event) });
+            let pressed_opt = match kc {
+                0x38 | 0x3C => Some(flags.contains(CGEventFlags::CGEventFlagShift)),
+                0x3B | 0x3E => Some(flags.contains(CGEventFlags::CGEventFlagControl)),
+                0x3A | 0x3D => Some(flags.contains(CGEventFlags::CGEventFlagAlternate)),
+                0x37 | 0x36 => Some(flags.contains(CGEventFlags::CGEventFlagCommand)),
+                0x39 => Some(flags.contains(CGEventFlags::CGEventFlagAlphaShift)),
+                _ => None,
+            };
+            if let (Some(hid), Some(pressed)) = (mac_keycode_to_hid(kc), pressed_opt) {
+                pushed = st
+                    .prod
+                    .push(RawInputEvent::Key {
+                        hid_usage: hid,
+                        pressed,
+                    })
+                    .is_ok();
+                if !pressed {
+                    pass_through_modifier_up = true;
+                }
+            }
+        }
+        _ => {}
     }
     if pushed {
         ctx.ctrl.notify_input();
@@ -421,6 +469,11 @@ extern "C" fn event_tap_callback(
 }
 
 pub fn run_hook_loop(ctrl: Arc<HookControl>, prod: Producer<RawInputEvent>) -> Result<(), HalError> {
+    // QOS_CLASS_USER_INTERACTIVE (0x21) pins the event tap runloop onto a high-priority
+    // Performance core on Apple Silicon so mouse callbacks never experience E-core scheduling jitter.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(0x21, 0);
+    }
     enable_background_cursor_control();
     let mask: u64 = (1 << 1) // LeftMouseDown
         | (1 << 2)           // LeftMouseUp
@@ -439,7 +492,12 @@ pub fn run_hook_loop(ctrl: Arc<HookControl>, prod: Producer<RawInputEvent>) -> R
 
     let ctx_ptr = Box::into_raw(Box::new(TapContext {
         ctrl,
-        prod: Mutex::new(prod),
+        tap_ref: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+        state: std::cell::UnsafeCell::new(TapState {
+            prod,
+            rem_x: 0.0,
+            rem_y: 0.0,
+        }),
     }));
 
     // kCGSessionEventTap = 1, kCGHeadInsertEventTap = 0, kCGEventTapOptionDefault = 0
@@ -458,6 +516,11 @@ pub fn run_hook_loop(ctrl: Arc<HookControl>, prod: Producer<RawInputEvent>) -> R
             drop(Box::from_raw(ctx_ptr));
         }
         return Err(HalError::PermissionDenied);
+    }
+    unsafe {
+        (*ctx_ptr)
+            .tap_ref
+            .store(tap_ref as *mut std::ffi::c_void, std::sync::atomic::Ordering::Release);
     }
 
     unsafe {

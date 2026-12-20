@@ -4,7 +4,8 @@
 mod win_service;
 
 use p2pkm_engine::{
-    AppConfig, CustomKeyMap, KeyMapMode, Language, PeerDisplayNode, PeerPlacement, VirtualDesktop,
+    facing_peer_logical_size, AppConfig, CustomKeyMap, KeyMapMode, Language, PeerDisplayNode,
+    PeerPlacement, VirtualDesktop,
 };
 use p2pkm_hal::{ClipboardContent, ClipboardProvider, HookControl, InputInjector, RawInputEvent};
 use p2pkm_net::{FocusState, MdnsDiscovery, MeshNode};
@@ -135,6 +136,7 @@ struct UiStateResponse {
     paused: bool,
     accessibility_ok: bool,
     service_status: &'static str,
+    effective_mouse_scale: f64,
     config: AppConfig,
     peers: Vec<UiPeer>,
 }
@@ -224,18 +226,28 @@ async fn sync_desktop_from_peers(
     vd: &mut VirtualDesktop,
 ) {
     let mut new_nodes = vec![local.clone()];
-    for (pid, hostname, _os, _addr, lw, lh, pw, ph, _rects) in node.peer_display_summaries().await {
+    for (pid, hostname, _os, _addr, lw, lh, pw, ph, rects) in node.peer_display_summaries().await {
         let placement = cfg
             .peer_placements
             .get(&hostname)
             .copied()
             .unwrap_or_default();
-        let peer_w = (lw as f32).max(1.0);
-        let peer_h = match placement {
-            // Keep vertical span at least as tall as local for convenient side-edge crossing
-            // while preserving actual multi-monitor dimensions when larger.
-            PeerPlacement::Left | PeerPlacement::Right => (lh as f32).max(local.logical_h),
-            PeerPlacement::Top | PeerPlacement::Bottom => (lh as f32).max(1.0),
+        let entry_edge = match placement {
+            PeerPlacement::Right => ScreenEdge::Left,
+            PeerPlacement::Left => ScreenEdge::Right,
+            PeerPlacement::Bottom => ScreenEdge::Top,
+            PeerPlacement::Top => ScreenEdge::Bottom,
+        };
+        let (facing_w, facing_h) = facing_peer_logical_size(entry_edge, lw, lh, &rects);
+        let (peer_w, peer_h) = match placement {
+            // Match the facing monitor's height (kept at least as tall as local for convenient side-edge crossing)
+            // so L-shaped portrait+landscape setups align 1:1 with the adjacent monitor.
+            PeerPlacement::Left | PeerPlacement::Right => {
+                (facing_w.max(1.0), facing_h.max(local.logical_h))
+            }
+            PeerPlacement::Top | PeerPlacement::Bottom => {
+                (facing_w.max(local.logical_w), facing_h.max(1.0))
+            }
         };
         let (cx, cy) = cfg.compute_peer_canvas_pos(local, &hostname, peer_w, peer_h);
         new_nodes.push(PeerDisplayNode {
@@ -301,6 +313,7 @@ async fn get_state(state: tauri::State<'_, AppState>) -> Result<UiStateResponse,
         FocusState::Controlling { .. } => "Controlling Remote".to_string(),
         FocusState::Controlled { .. } => "Controlled by Peer".to_string(),
     };
+    let effective_mouse_scale = state.node.refresh_hook_mouse_scale().await;
     Ok(UiStateResponse {
         hostname: state.node.hostname.clone(),
         os: os_label(state.node.os),
@@ -312,6 +325,7 @@ async fn get_state(state: tauri::State<'_, AppState>) -> Result<UiStateResponse,
         paused: state.node.is_paused(),
         accessibility_ok: can_suppress_outgoing(),
         service_status: current_service_status(),
+        effective_mouse_scale,
         config: cfg,
         peers,
     })
@@ -415,10 +429,13 @@ fn apply_launch_at_login(_enabled: bool, _is_system_service: bool) -> Result<(),
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn save_config(
     listen_port: u16,
     overshoot_px: i32,
+    mouse_speed: Option<f32>,
+    adaptive_mouse_speed: Option<bool>,
     keymap_mode: KeyMapMode,
     custom_keymap: Option<CustomKeyMap>,
     allow_outgoing: Option<bool>,
@@ -428,6 +445,14 @@ async fn save_config(
     let mut cfg = state.config.write().await;
     cfg.listen_port = listen_port;
     cfg.overshoot_px = overshoot_px.clamp(10, 300);
+    if let Some(ms) = mouse_speed {
+        if ms.is_finite() {
+            cfg.mouse_speed = ms.clamp(0.3, 4.0);
+        }
+    }
+    if let Some(ams) = adaptive_mouse_speed {
+        cfg.adaptive_mouse_speed = ams;
+    }
     cfg.keymap_mode = keymap_mode;
     if let Some(ck) = custom_keymap {
         cfg.custom_keymap = ck;
@@ -448,6 +473,10 @@ async fn save_config(
         .overshoot_limit
         .store(cfg.overshoot_px, Ordering::Relaxed);
     state.node.set_return_overshoot_px(cfg.overshoot_px);
+    state
+        .node
+        .set_mouse_speed(cfg.mouse_speed, cfg.adaptive_mouse_speed)
+        .await;
     state
         .node
         .set_key_map(cfg.keymap_mode, cfg.custom_keymap.clone())
@@ -1088,6 +1117,8 @@ fn run_embedded_daemon() {
     struct ConfigUpdateReq {
         listen_port: u16,
         overshoot_px: i32,
+        mouse_speed: Option<f32>,
+        adaptive_mouse_speed: Option<bool>,
         keymap_mode: KeyMapMode,
         custom_keymap: Option<CustomKeyMap>,
         allow_outgoing: Option<bool>,
@@ -1171,6 +1202,7 @@ fn run_embedded_daemon() {
     };
     node.set_return_overshoot_px(cfg.overshoot_px);
     node.set_paused(cfg.paused);
+    rt.block_on(node.set_mouse_speed(cfg.mouse_speed, cfg.adaptive_mouse_speed));
     rt.block_on(node.set_key_map(cfg.keymap_mode, cfg.custom_keymap.clone()));
     rt.block_on(node.update_local_display(local_node_init, local_rects_init));
 
@@ -1283,6 +1315,7 @@ fn run_embedded_daemon() {
                                 FocusState::Controlling { .. } => "Controlling Remote".to_string(),
                                 FocusState::Controlled { .. } => "Controlled by Peer".to_string(),
                             };
+                            let effective_mouse_scale = n.refresh_hook_mouse_scale().await;
                             let resp = UiStateResponse {
                                 hostname: n.hostname.clone(),
                                 os: os_label(n.os),
@@ -1294,6 +1327,7 @@ fn run_embedded_daemon() {
                                 paused: n.is_paused(),
                                 accessibility_ok: true,
                                 service_status: "running",
+                                effective_mouse_scale,
                                 config: cfg_r,
                                 peers,
                             };
@@ -1308,6 +1342,14 @@ fn run_embedded_daemon() {
                                 let mut cfg_w = c.write().await;
                                 cfg_w.listen_port = upd.listen_port;
                                 cfg_w.overshoot_px = upd.overshoot_px.clamp(10, 300);
+                                if let Some(ms) = upd.mouse_speed {
+                                    if ms.is_finite() {
+                                        cfg_w.mouse_speed = ms.clamp(0.3, 4.0);
+                                    }
+                                }
+                                if let Some(ams) = upd.adaptive_mouse_speed {
+                                    cfg_w.adaptive_mouse_speed = ams;
+                                }
                                 cfg_w.keymap_mode = upd.keymap_mode;
                                 if let Some(ck) = upd.custom_keymap {
                                     cfg_w.custom_keymap = ck;
@@ -1330,6 +1372,8 @@ fn run_embedded_daemon() {
                                 }
                                 ov.store(cfg_w.overshoot_px, Ordering::Relaxed);
                                 n.set_return_overshoot_px(cfg_w.overshoot_px);
+                                n.set_mouse_speed(cfg_w.mouse_speed, cfg_w.adaptive_mouse_speed)
+                                    .await;
                                 n.set_key_map(cfg_w.keymap_mode, cfg_w.custom_keymap.clone()).await;
                                 let _ = cfg_w.save_to(&cp);
                             }
@@ -1480,6 +1524,9 @@ fn run_embedded_daemon() {
         tokio::spawn(async move {
             while let Some(peer) = rx_peers.recv().await {
                 nc.register_peer_addr(peer.peer_id, peer.addr).await;
+                if nc.is_peer_connected_at(&peer.peer_id, peer.addr).await {
+                    continue;
+                }
                 if nc.connect_peer(peer.addr).await.is_err() {
                     continue;
                 }
@@ -1514,19 +1561,21 @@ fn run_embedded_daemon() {
             })
             .expect("Failed to spawn OS hook thread");
 
-        const MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
+        // Sub-millisecond burst guard (750us ≈ 1333Hz cap): 125Hz BLE, 240Hz Trackpad, 500Hz & 1000Hz
+        // mice transmit with 0.00ms artificial delay, while 4kHz/8kHz esports bursts coalesce cleanly.
+        const MIN_MOVE_SEND_GAP: Duration = Duration::from_micros(750);
         let mut was_suppressed = false;
         let mut last_focus_req = std::time::Instant::now() - Duration::from_secs(1);
         let mut last_display_poll = std::time::Instant::now();
         let mut last_desync_check = std::time::Instant::now();
-        let mut last_move_sent = std::time::Instant::now() - MOVE_COALESCE_INTERVAL;
+        let mut last_move_sent = std::time::Instant::now() - MIN_MOVE_SEND_GAP;
         let mut outgoing_overshoot: i32 = 0;
         let mut pending_move: Option<(i32, i32)> = None;
         let mut pending_scroll: Option<(i32, i32)> = None;
 
         loop {
             let wait_dur = if pending_move.is_some() {
-                MOVE_COALESCE_INTERVAL.saturating_sub(last_move_sent.elapsed())
+                MIN_MOVE_SEND_GAP.saturating_sub(last_move_sent.elapsed())
             } else {
                 Duration::from_millis(16)
             };
@@ -1641,17 +1690,20 @@ fn run_embedded_daemon() {
                     other => {
                         if let Some((dx, dy)) = pending_move.take() {
                             if dx != 0 || dy != 0 {
-                                node.send_input_event(RawInputEvent::MouseMove {
-                                    dx,
-                                    dy,
-                                    abs_x: 0,
-                                    abs_y: 0,
-                                })
-                                .await;
+                                if !node.send_mouse_move_fast(dx, dy) {
+                                    node.send_input_event(RawInputEvent::MouseMove {
+                                        dx,
+                                        dy,
+                                        abs_x: 0,
+                                        abs_y: 0,
+                                    })
+                                    .await;
+                                }
+                                last_move_sent = std::time::Instant::now();
                             }
                         }
                         if let Some((dx, dy)) = pending_scroll.take() {
-                            if dx != 0 || dy != 0 {
+                            if (dx != 0 || dy != 0) && !node.send_mouse_scroll_fast(dx, dy) {
                                 node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
                                     .await;
                             }
@@ -1661,21 +1713,23 @@ fn run_embedded_daemon() {
                 }
             }
             if let Some((dx, dy)) = pending_scroll.take() {
-                if dx != 0 || dy != 0 {
+                if (dx != 0 || dy != 0) && !node.send_mouse_scroll_fast(dx, dy) {
                     node.send_input_event(RawInputEvent::MouseScroll { dx, dy })
                         .await;
                 }
             }
-            if last_move_sent.elapsed() >= MOVE_COALESCE_INTERVAL {
+            if last_move_sent.elapsed() >= MIN_MOVE_SEND_GAP {
                 if let Some((dx, dy)) = pending_move.take() {
                     if dx != 0 || dy != 0 {
-                        node.send_input_event(RawInputEvent::MouseMove {
-                            dx,
-                            dy,
-                            abs_x: 0,
-                            abs_y: 0,
-                        })
-                        .await;
+                        if !node.send_mouse_move_fast(dx, dy) {
+                            node.send_input_event(RawInputEvent::MouseMove {
+                                dx,
+                                dy,
+                                abs_x: 0,
+                                abs_y: 0,
+                            })
+                            .await;
+                        }
                         last_move_sent = std::time::Instant::now();
                     }
                 }
@@ -1770,6 +1824,7 @@ fn main() {
             .expect("Failed to bind QUIC MeshNode on fallback port")
         }
     };
+    rt.block_on(node.set_mouse_speed(cfg.mouse_speed, cfg.adaptive_mouse_speed));
     rt.block_on(node.update_local_display(local_node_init.clone(), local_rects_init));
     node.set_return_overshoot_px(cfg.overshoot_px);
     node.set_paused(cfg.paused);
@@ -1820,6 +1875,9 @@ fn main() {
         tokio::spawn(async move {
             while let Some(peer) = rx_peers.recv().await {
                 nc.register_peer_addr(peer.peer_id, peer.addr).await;
+                if nc.is_peer_connected_at(&peer.peer_id, peer.addr).await {
+                    continue;
+                }
                 if nc.connect_peer(peer.addr).await.is_err() {
                     continue;
                 }
@@ -1879,18 +1937,20 @@ fn main() {
             })
             .expect("Failed to spawn OS hook thread");
 
-        const MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
+        // Sub-millisecond burst guard (750us ≈ 1333Hz cap): 125Hz BLE, 240Hz Trackpad, 500Hz & 1000Hz
+        // mice transmit with 0.00ms artificial delay, while 4kHz/8kHz esports bursts coalesce cleanly.
+        const MIN_MOVE_SEND_GAP: Duration = Duration::from_micros(750);
         let mut was_suppressed = false;
         let mut last_focus_req = std::time::Instant::now() - Duration::from_secs(1);
         let mut last_display_poll = std::time::Instant::now();
         let mut last_desync_check = std::time::Instant::now();
-        let mut last_move_sent = std::time::Instant::now() - MOVE_COALESCE_INTERVAL;
+        let mut last_move_sent = std::time::Instant::now() - MIN_MOVE_SEND_GAP;
         let mut outgoing_overshoot: i32 = 0;
         let mut pending_move: Option<(i32, i32)> = None;
         let mut pending_scroll: Option<(i32, i32)> = None;
         loop {
             let wait_dur = if pending_move.is_some() {
-                MOVE_COALESCE_INTERVAL.saturating_sub(last_move_sent.elapsed())
+                MIN_MOVE_SEND_GAP.saturating_sub(last_move_sent.elapsed())
             } else {
                 Duration::from_millis(16)
             };
@@ -2007,18 +2067,21 @@ fn main() {
                     other => {
                         if let Some((dx, dy)) = pending_move.take() {
                             if dx != 0 || dy != 0 {
-                                node_bg
-                                    .send_input_event(RawInputEvent::MouseMove {
-                                        dx,
-                                        dy,
-                                        abs_x: 0,
-                                        abs_y: 0,
-                                    })
-                                    .await;
+                                if !node_bg.send_mouse_move_fast(dx, dy) {
+                                    node_bg
+                                        .send_input_event(RawInputEvent::MouseMove {
+                                            dx,
+                                            dy,
+                                            abs_x: 0,
+                                            abs_y: 0,
+                                        })
+                                        .await;
+                                }
+                                last_move_sent = std::time::Instant::now();
                             }
                         }
                         if let Some((dx, dy)) = pending_scroll.take() {
-                            if dx != 0 || dy != 0 {
+                            if (dx != 0 || dy != 0) && !node_bg.send_mouse_scroll_fast(dx, dy) {
                                 node_bg
                                     .send_input_event(RawInputEvent::MouseScroll { dx, dy })
                                     .await;
@@ -2029,23 +2092,25 @@ fn main() {
                 }
             }
             if let Some((dx, dy)) = pending_scroll.take() {
-                if dx != 0 || dy != 0 {
+                if (dx != 0 || dy != 0) && !node_bg.send_mouse_scroll_fast(dx, dy) {
                     node_bg
                         .send_input_event(RawInputEvent::MouseScroll { dx, dy })
                         .await;
                 }
             }
-            if last_move_sent.elapsed() >= MOVE_COALESCE_INTERVAL {
+            if last_move_sent.elapsed() >= MIN_MOVE_SEND_GAP {
                 if let Some((dx, dy)) = pending_move.take() {
                     if dx != 0 || dy != 0 {
-                        node_bg
-                            .send_input_event(RawInputEvent::MouseMove {
-                                dx,
-                                dy,
-                                abs_x: 0,
-                                abs_y: 0,
-                            })
-                            .await;
+                        if !node_bg.send_mouse_move_fast(dx, dy) {
+                            node_bg
+                                .send_input_event(RawInputEvent::MouseMove {
+                                    dx,
+                                    dy,
+                                    abs_x: 0,
+                                    abs_y: 0,
+                                })
+                                .await;
+                        }
                         last_move_sent = std::time::Instant::now();
                     }
                 }

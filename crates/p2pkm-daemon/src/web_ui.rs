@@ -1,8 +1,9 @@
 use p2pkm_engine::{
-    AppConfig, CustomKeyMap, KeyMapMode, Language, PeerDisplayNode, PeerPlacement, VirtualDesktop,
+    facing_peer_logical_size, AppConfig, CustomKeyMap, KeyMapMode, Language, PeerDisplayNode,
+    PeerPlacement, VirtualDesktop,
 };
 use p2pkm_net::{FocusState, MeshNode};
-use p2pkm_proto::OsKind;
+use p2pkm_proto::{OsKind, ScreenEdge};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -39,6 +40,7 @@ struct UiStateResponse {
     focus_state: String,
     paused: bool,
     accessibility_ok: bool,
+    effective_mouse_scale: f64,
     config: AppConfig,
     peers: Vec<UiPeer>,
 }
@@ -47,6 +49,8 @@ struct UiStateResponse {
 struct ConfigUpdateReq {
     listen_port: u16,
     overshoot_px: i32,
+    mouse_speed: Option<f32>,
+    adaptive_mouse_speed: Option<bool>,
     keymap_mode: KeyMapMode,
     custom_keymap: Option<CustomKeyMap>,
     allow_outgoing: Option<bool>,
@@ -89,16 +93,26 @@ pub async fn sync_desktop_from_peers(
     vd: &mut VirtualDesktop,
 ) {
     let mut new_nodes = vec![local_node.clone()];
-    for (pid, hostname, _os, _addr, lw, lh, pw, ph, _rects) in node.peer_display_summaries().await {
+    for (pid, hostname, _os, _addr, lw, lh, pw, ph, rects) in node.peer_display_summaries().await {
         let placement = cfg
             .peer_placements
             .get(&hostname)
             .copied()
             .unwrap_or_default();
-        let peer_w = (lw as f32).max(1.0);
-        let peer_h = match placement {
-            PeerPlacement::Left | PeerPlacement::Right => (lh as f32).max(local_node.logical_h),
-            PeerPlacement::Top | PeerPlacement::Bottom => (lh as f32).max(1.0),
+        let entry_edge = match placement {
+            PeerPlacement::Right => ScreenEdge::Left,
+            PeerPlacement::Left => ScreenEdge::Right,
+            PeerPlacement::Bottom => ScreenEdge::Top,
+            PeerPlacement::Top => ScreenEdge::Bottom,
+        };
+        let (facing_w, facing_h) = facing_peer_logical_size(entry_edge, lw, lh, &rects);
+        let (peer_w, peer_h) = match placement {
+            PeerPlacement::Left | PeerPlacement::Right => {
+                (facing_w.max(1.0), facing_h.max(local_node.logical_h))
+            }
+            PeerPlacement::Top | PeerPlacement::Bottom => {
+                (facing_w.max(local_node.logical_w), facing_h.max(1.0))
+            }
         };
         let (cx, cy) = cfg.compute_peer_canvas_pos(local_node, &hostname, peer_w, peer_h);
         new_nodes.push(PeerDisplayNode {
@@ -195,6 +209,7 @@ pub fn spawn_web_ui(
                             FocusState::Controlling { .. } => "Controlling Remote".to_string(),
                             FocusState::Controlled { .. } => "Controlled by Peer".to_string(),
                         };
+                        let effective_mouse_scale = node.refresh_hook_mouse_scale().await;
                         let resp = UiStateResponse {
                             hostname: node.hostname.clone(),
                             os: os_label(node.os),
@@ -208,6 +223,7 @@ pub fn spawn_web_ui(
                             focus_state: fstate,
                             paused: node.is_paused(),
                             accessibility_ok: true,
+                            effective_mouse_scale,
                             config: cfg,
                             peers,
                         };
@@ -219,6 +235,14 @@ pub fn spawn_web_ui(
                             let mut cfg = config.write().await;
                             cfg.listen_port = upd.listen_port;
                             cfg.overshoot_px = upd.overshoot_px.clamp(10, 300);
+                            if let Some(ms) = upd.mouse_speed {
+                                if ms.is_finite() {
+                                    cfg.mouse_speed = ms.clamp(0.3, 4.0);
+                                }
+                            }
+                            if let Some(ams) = upd.adaptive_mouse_speed {
+                                cfg.adaptive_mouse_speed = ams;
+                            }
                             cfg.keymap_mode = upd.keymap_mode;
                             if let Some(ck) = upd.custom_keymap {
                                 cfg.custom_keymap = ck;
@@ -231,6 +255,8 @@ pub fn spawn_web_ui(
                             }
                             overshoot_limit.store(cfg.overshoot_px, Ordering::Relaxed);
                             node.set_return_overshoot_px(cfg.overshoot_px);
+                            node.set_mouse_speed(cfg.mouse_speed, cfg.adaptive_mouse_speed)
+                                .await;
                             node.set_key_map(cfg.keymap_mode, cfg.custom_keymap.clone()).await;
                             let _ = cfg.save_to(&config_path);
                         }

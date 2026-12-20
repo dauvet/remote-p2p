@@ -1,7 +1,8 @@
 use crate::fsm::{FocusDecision, FocusFsm, FocusState};
 use p2pkm_engine::{
+    compute_effective_mouse_scale, evaluate_return_edge_push, has_left_entry_zone,
     map_hid_key_with_custom, sanitize_rel_path, ClipboardLoopGuard, ClipboardPayload, CustomKeyMap,
-    KeyMapMode, PeerDisplayNode, DEFAULT_OVERSHOOT_PX, FILE_CHUNK_SIZE,
+    KeyMapMode, PeerDisplayNode, DEFAULT_MOUSE_SPEED, DEFAULT_OVERSHOOT_PX, FILE_CHUNK_SIZE,
 };
 use p2pkm_hal::{ClipboardProvider, HookControl, InputInjector, RawInputEvent};
 use p2pkm_proto::{
@@ -12,7 +13,7 @@ use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -93,11 +94,13 @@ fn make_quic_configs() -> Result<(ServerConfig, ClientConfig), NetError> {
     let mut transport_cfg = quinn::TransportConfig::default();
     transport_cfg.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     transport_cfg.keep_alive_interval(Some(Duration::from_secs(3)));
-    // LAN low-latency tuning: fast initial RTT and tight datagram send buffer so Wi-Fi hiccups
-    // never queue stale mouse-move datagrams (eliminating bufferbloat lag).
-    transport_cfg.initial_rtt(Duration::from_millis(5));
-    transport_cfg.datagram_send_buffer_size(8 * 1024);
-    transport_cfg.datagram_receive_buffer_size(Some(64 * 1024));
+    // LAN ultra-low-latency tuning: fast initial RTT, strict stream priority preemption
+    // (`send_fairness(false)` so +100 priority clicks/keys preempt -100 background file transfers),
+    // and generous datagram buffers without bufferbloat.
+    transport_cfg.initial_rtt(Duration::from_millis(4));
+    transport_cfg.send_fairness(false);
+    transport_cfg.datagram_send_buffer_size(32 * 1024);
+    transport_cfg.datagram_receive_buffer_size(Some(128 * 1024));
     let transport_cfg = Arc::new(transport_cfg);
 
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(
@@ -150,8 +153,19 @@ pub struct MeshNode {
     clipboard_guard: Arc<Mutex<ClipboardLoopGuard>>,
     clipboard_provider: Option<Arc<dyn ClipboardProvider>>,
     received_files: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
-    controlled_entry: Arc<Mutex<Option<(ScreenEdge, bool, i32)>>>,
+    controlled_entry: std::sync::Mutex<Option<(ScreenEdge, bool, i32)>>,
     last_exit_edge: Arc<Mutex<Option<ScreenEdge>>>,
+    /// Synchronous zero-await cache of active outgoing target `(PeerId, Connection)` for `MouseMove` / `MouseScroll`.
+    fast_controlling: std::sync::RwLock<Option<(PeerId, Connection)>>,
+    /// Synchronous zero-await cache of active incoming controller `PeerId` so datagrams never lock `fsm`.
+    fast_controlled_by: std::sync::RwLock<Option<PeerId>>,
+    /// Monotonic nanoseconds since `node_start` of the latest incoming packet from `fast_controlled_by`.
+    last_controlled_activity_ns: AtomicU64,
+    node_start: Instant,
+    /// Synchronous cache of `(physical_bounds, local_rects)` for zero-await return-edge geometry.
+    fast_local_geometry: std::sync::RwLock<((i32, i32, i32, i32), Vec<RemoteDisplayRect>)>,
+    /// User remote pointer speed `(base_speed, adaptive_mouse_speed)`.
+    mouse_speed_cfg: std::sync::RwLock<(f32, bool)>,
     return_overshoot_px: AtomicI32,
     paused: AtomicBool,
     seq: AtomicU32,
@@ -210,6 +224,7 @@ impl MeshNode {
             .map_err(|e| NetError::Endpoint(e.to_string()))?;
         endpoint.set_default_client_config(client_cfg);
 
+        let initial_bounds = local_display.physical_bounds();
         let node = Arc::new(Self {
             peer_id,
             os,
@@ -231,8 +246,14 @@ impl MeshNode {
             clipboard_guard: Arc::new(Mutex::new(ClipboardLoopGuard::new())),
             clipboard_provider,
             received_files: Arc::new(Mutex::new(Vec::new())),
-            controlled_entry: Arc::new(Mutex::new(None)),
+            controlled_entry: std::sync::Mutex::new(None),
             last_exit_edge: Arc::new(Mutex::new(None)),
+            fast_controlling: std::sync::RwLock::new(None),
+            fast_controlled_by: std::sync::RwLock::new(None),
+            last_controlled_activity_ns: AtomicU64::new(0),
+            node_start: Instant::now(),
+            fast_local_geometry: std::sync::RwLock::new((initial_bounds, Vec::new())),
+            mouse_speed_cfg: std::sync::RwLock::new((DEFAULT_MOUSE_SPEED, false)),
             return_overshoot_px: AtomicI32::new(DEFAULT_OVERSHOOT_PX),
             paused: AtomicBool::new(false),
             seq: AtomicU32::new(1),
@@ -244,16 +265,98 @@ impl MeshNode {
         Ok(node)
     }
 
+    #[inline(always)]
+    fn now_ns(&self) -> u64 {
+        self.node_start.elapsed().as_nanos() as u64
+    }
+
+    #[inline]
+    fn clear_fast_focus_caches(&self) {
+        if let Ok(mut g) = self.fast_controlling.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.fast_controlled_by.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.controlled_entry.lock() {
+            *g = None;
+        }
+    }
+
     pub fn set_return_overshoot_px(&self, px: i32) {
         self.return_overshoot_px.store(px.max(10), Ordering::Relaxed);
     }
 
+    pub async fn set_mouse_speed(&self, mouse_speed: f32, adaptive: bool) {
+        let clamped = if mouse_speed.is_finite() {
+            mouse_speed.clamp(0.3, 4.0)
+        } else {
+            DEFAULT_MOUSE_SPEED
+        };
+        if let Ok(mut g) = self.mouse_speed_cfg.write() {
+            *g = (clamped, adaptive);
+        }
+        self.refresh_hook_mouse_scale().await;
+    }
+
+    /// Computes and applies the live effective outgoing mouse speed multiplier (accounting for
+    /// user `mouse_speed` + target peer's physical resolution & multi-monitor layout when `adaptive` is on).
+    pub async fn refresh_hook_mouse_scale(&self) -> f64 {
+        let (base_speed, adaptive) = self
+            .mouse_speed_cfg
+            .read()
+            .map(|g| *g)
+            .unwrap_or((DEFAULT_MOUSE_SPEED, false));
+        let active_target = self
+            .fast_controlling
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(pid, _)| *pid));
+        let local_disp = self.local_display.read().await.clone();
+        let local_rects = self.local_rects.read().await.clone();
+        let peers = self.peers.read().await;
+        let target_sess = active_target
+            .and_then(|pid| peers.get(&pid))
+            .or_else(|| peers.values().find(|s| s.conn.close_reason().is_none()));
+        let scale = if let Some(sess) = target_sess {
+            compute_effective_mouse_scale(
+                &local_disp,
+                &local_rects,
+                sess.physical_w,
+                sess.physical_h,
+                &sess.displays,
+                base_speed,
+                adaptive,
+            )
+        } else {
+            (base_speed as f64).clamp(0.3, 4.0)
+        };
+        self.hook_ctrl.set_mouse_scale(scale);
+        scale
+    }
+
+    pub fn current_effective_mouse_scale(&self) -> f64 {
+        self.hook_ctrl.mouse_scale()
+    }
+
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+        if paused {
+            self.clear_fast_focus_caches();
+        }
     }
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    pub async fn is_peer_connected_at(&self, peer_id: &PeerId, addr: SocketAddr) -> bool {
+        self.peers
+            .read()
+            .await
+            .get(peer_id)
+            .map(|s| s.conn.close_reason().is_none() && s.conn.remote_address() == addr)
+            .unwrap_or(false)
     }
 
     pub async fn set_key_map(&self, mode: KeyMapMode, custom: CustomKeyMap) {
@@ -270,8 +373,13 @@ impl MeshNode {
             physical_h: disp.physical_h,
             displays: rects.clone(),
         };
+        let bounds = disp.physical_bounds();
+        if let Ok(mut g) = self.fast_local_geometry.write() {
+            *g = (bounds, rects.clone());
+        }
         *self.local_display.write().await = disp;
         *self.local_rects.write().await = rects;
+        let _ = self.refresh_hook_mouse_scale().await;
         let conns: Vec<Connection> = self
             .peers
             .read()
@@ -368,6 +476,7 @@ impl MeshNode {
     }
 
     pub async fn close_all_connections(&self) {
+        self.clear_fast_focus_caches();
         let sessions: Vec<PeerSession> = self.peers.write().await.drain().map(|(_, v)| v).collect();
         for s in sessions {
             s.conn.close(0u32.into(), b"reset");
@@ -443,7 +552,7 @@ impl MeshNode {
             if should_reset {
                 warn!(?dead_peers, "Refresh detected dead active peer -> resetting focus to LOCAL");
                 fsm.force_local();
-                *self.controlled_entry.lock().await = None;
+                self.clear_fast_focus_caches();
                 self.hook_ctrl.set_suppressed(false);
                 self.injector.release_all_held();
             }
@@ -517,22 +626,48 @@ impl MeshNode {
             known.retain(|pid, a| *a != addr || *pid == remote_id);
             known.insert(remote_id, addr);
         }
-        self.peers.write().await.insert(
-            remote_id,
-            PeerSession {
-                conn: conn.clone(),
-                os: remote_os,
-                hostname: remote_host,
-                logical_w: 1920,
-                logical_h: 1080,
-                physical_w: 1920,
-                physical_h: 1080,
-                displays: Vec::new(),
-            },
-        );
+        {
+            let mut peers = self.peers.write().await;
+            let (lw, lh, pw, ph, prev_displays) = peers
+                .get(&remote_id)
+                .map(|prev| {
+                    if prev.conn.stable_id() != conn.stable_id() {
+                        prev.conn.close(0u32.into(), b"replaced");
+                    }
+                    (
+                        prev.logical_w,
+                        prev.logical_h,
+                        prev.physical_w,
+                        prev.physical_h,
+                        prev.displays.clone(),
+                    )
+                })
+                .unwrap_or((1920, 1080, 1920, 1080, Vec::new()));
+            peers.insert(
+                remote_id,
+                PeerSession {
+                    conn: conn.clone(),
+                    os: remote_os,
+                    hostname: remote_host,
+                    logical_w: lw,
+                    logical_h: lh,
+                    physical_w: pw,
+                    physical_h: ph,
+                    displays: prev_displays,
+                },
+            );
+        }
+        if let Ok(mut g) = self.fast_controlling.write() {
+            if let Some((pid, c)) = g.as_mut() {
+                if *pid == remote_id {
+                    *c = conn.clone();
+                }
+            }
+        }
         self.spawn_peer_loops(remote_id, conn.clone());
         let layout_pkt = self.local_display_packet().await;
         let _ = send_reliable(&conn, &layout_pkt).await;
+        let _ = self.refresh_hook_mouse_scale().await;
         Ok(remote_id)
     }
 
@@ -581,9 +716,9 @@ impl MeshNode {
             let prev = fsm.force_local();
             (prev, ep)
         };
+        self.clear_fast_focus_caches();
         self.hook_ctrl.set_suppressed(false);
         self.injector.release_all_held();
-        *self.controlled_entry.lock().await = None;
         if let Some(peer) = target {
             if let Some(sess) = self.peers.read().await.get(&peer).cloned() {
                 let _ = send_reliable(&sess.conn, &Packet::FocusRevoke { epoch, reason }).await;
@@ -595,10 +730,14 @@ impl MeshNode {
     /// while this machine is `Controlled` by a remote peer: immediately reclaims `Local`
     /// and notifies the remote controller to unpark/stop streaming.
     pub async fn preempt_if_controlled(&self) {
-        let is_controlled = matches!(self.fsm.lock().await.state, FocusState::Controlled { .. });
+        let is_controlled = self
+            .fast_controlled_by
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+            || matches!(self.fsm.lock().await.state, FocusState::Controlled { .. });
         if is_controlled {
             info!("Local physical input detected while CONTROLLED -> preempting to LOCAL");
-            *self.controlled_entry.lock().await = None;
             self.revoke_focus(1).await;
         }
     }
@@ -792,10 +931,12 @@ impl MeshNode {
                 break;
             }
             hasher.update(&buf[..n]);
+            // Yield between 256KB chunks so real-time mouse/keyboard tasks never stall on worker threads.
+            tokio::task::yield_now().await;
         }
         let hash = *hasher.finalize().as_bytes();
 
-        // Stream pass 2: rewind and stream 256KB chunks over QUIC
+        // Stream pass 2: rewind and stream 256KB chunks over low-priority QUIC stream
         use tokio::io::AsyncSeekExt;
         file.seek(std::io::SeekFrom::Start(0))
             .await
@@ -805,6 +946,7 @@ impl MeshNode {
             .await
             .map_err(|_| NetError::Connection("open_bi timed out".into()))?
             .map_err(|e| NetError::Connection(e.to_string()))?;
+        let _ = send.set_priority(-100);
 
         let path_bytes = rel_path.as_bytes();
         let path_len = path_bytes.len().min(u16::MAX as usize) as u16;
@@ -869,6 +1011,7 @@ impl MeshNode {
             .await
             .map_err(|_| NetError::Connection("open_bi timed out".into()))?
             .map_err(|e| NetError::Connection(e.to_string()))?;
+        let _ = send.set_priority(-100);
 
         let path_bytes = rel_path.as_bytes();
         let path_len = path_bytes.len().min(u16::MAX as usize) as u16;
@@ -901,6 +1044,55 @@ impl MeshNode {
         Ok(hash)
     }
 
+    /// Synchronous, zero-await, zero-heap-clone fast-path for outgoing `MouseMove` datagrams.
+    #[inline]
+    pub fn send_mouse_move_fast(&self, dx: i32, dy: i32) -> bool {
+        if self.is_paused() || (dx == 0 && dy == 0) {
+            return false;
+        }
+        let conn = {
+            let Ok(guard) = self.fast_controlling.read() else {
+                return false;
+            };
+            let Some((_, ref c)) = *guard else {
+                return false;
+            };
+            c.clone()
+        };
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let bytes = Packet::encode_mouse_move_fast(
+            seq,
+            dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            0,
+        );
+        conn.send_datagram(bytes).is_ok()
+    }
+
+    /// Synchronous, zero-await, zero-heap-clone fast-path for outgoing `MouseScroll` datagrams.
+    #[inline]
+    pub fn send_mouse_scroll_fast(&self, dx: i32, dy: i32) -> bool {
+        if self.is_paused() || (dx == 0 && dy == 0) {
+            return false;
+        }
+        let conn = {
+            let Ok(guard) = self.fast_controlling.read() else {
+                return false;
+            };
+            let Some((_, ref c)) = *guard else {
+                return false;
+            };
+            c.clone()
+        };
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let bytes = Packet::encode_mouse_scroll_fast(
+            seq,
+            dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
+        conn.send_datagram(bytes).is_ok()
+    }
+
     pub async fn send_input_event(&self, ev: RawInputEvent) {
         if matches!(ev, RawInputEvent::PanicHotkey) {
             self.revoke_focus(1).await;
@@ -909,6 +1101,20 @@ impl MeshNode {
         if self.is_paused() {
             return;
         }
+        match ev {
+            RawInputEvent::MouseMove { dx, dy, .. } => {
+                if self.send_mouse_move_fast(dx, dy) {
+                    return;
+                }
+            }
+            RawInputEvent::MouseScroll { dx, dy } => {
+                if self.send_mouse_scroll_fast(dx, dy) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+
         let target = {
             let fsm = self.fsm.lock().await;
             match fsm.state {
@@ -917,39 +1123,41 @@ impl MeshNode {
             }
         };
         let Some(target) = target else { return };
-        let Some(sess) = self.peers.read().await.get(&target).cloned() else {
-            return;
+        let (conn, remote_os) = {
+            let peers = self.peers.read().await;
+            let Some(sess) = peers.get(&target) else {
+                return;
+            };
+            (sess.conn.clone(), sess.os)
         };
-        let conn = sess.conn;
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         match ev {
             RawInputEvent::MouseMove { dx, dy, .. } => {
-                let pkt = Packet::MouseMove {
+                let bytes = Packet::encode_mouse_move_fast(
                     seq,
-                    dx: dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    dy: dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    timestamp_us: 0,
-                };
-                let _ = conn.send_datagram(pkt.to_bytes());
+                    dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    0,
+                );
+                let _ = conn.send_datagram(bytes);
             }
             RawInputEvent::MouseButton { button, pressed } => {
                 let _ = send_reliable(&conn, &Packet::MouseButton { seq, button, pressed }).await;
             }
             RawInputEvent::MouseScroll { dx, dy } => {
-                let pkt = Packet::MouseScroll {
+                let bytes = Packet::encode_mouse_scroll_fast(
                     seq,
-                    dx: dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    dy: dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                };
-                // Send scroll over QUIC datagram (zero stream-open latency / no head-of-line blocking).
-                let _ = conn.send_datagram(pkt.to_bytes());
+                    dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+                let _ = conn.send_datagram(bytes);
             }
             RawInputEvent::Key { hid_usage, pressed } => {
                 let mode = *self.keymap_mode.read().await;
                 let custom = self.custom_keymap.read().await;
                 let mapped =
-                    map_hid_key_with_custom(hid_usage, self.os, sess.os, mode, &custom);
+                    map_hid_key_with_custom(hid_usage, self.os, remote_os, mode, &custom);
                 let _ = send_reliable(
                     &conn,
                     &Packet::KeyEvent {
@@ -987,22 +1195,48 @@ impl MeshNode {
                     if send_reliable(&conn, &hello).await.is_err() {
                         return;
                     }
-                    node.peers.write().await.insert(
-                        peer_id,
-                        PeerSession {
-                            conn: conn.clone(),
-                            os,
-                            hostname,
-                            logical_w: 1920,
-                            logical_h: 1080,
-                            physical_w: 1920,
-                            physical_h: 1080,
-                            displays: Vec::new(),
-                        },
-                    );
+                    {
+                        let mut peers = node.peers.write().await;
+                        let (lw, lh, pw, ph, prev_displays) = peers
+                            .get(&peer_id)
+                            .map(|prev| {
+                                if prev.conn.stable_id() != conn.stable_id() {
+                                    prev.conn.close(0u32.into(), b"replaced");
+                                }
+                                (
+                                    prev.logical_w,
+                                    prev.logical_h,
+                                    prev.physical_w,
+                                    prev.physical_h,
+                                    prev.displays.clone(),
+                                )
+                            })
+                            .unwrap_or((1920, 1080, 1920, 1080, Vec::new()));
+                        peers.insert(
+                            peer_id,
+                            PeerSession {
+                                conn: conn.clone(),
+                                os,
+                                hostname,
+                                logical_w: lw,
+                                logical_h: lh,
+                                physical_w: pw,
+                                physical_h: ph,
+                                displays: prev_displays,
+                            },
+                        );
+                    }
+                    if let Ok(mut g) = node.fast_controlling.write() {
+                        if let Some((pid, c)) = g.as_mut() {
+                            if *pid == peer_id {
+                                *c = conn.clone();
+                            }
+                        }
+                    }
                     node.spawn_peer_loops(peer_id, conn.clone());
                     let layout_pkt = node.local_display_packet().await;
                     let _ = send_reliable(&conn, &layout_pkt).await;
+                    let _ = node.refresh_hook_mouse_scale().await;
                 });
             }
         });
@@ -1155,15 +1389,24 @@ impl MeshNode {
             let mut interval = tokio::time::interval(Duration::from_millis(100));
             loop {
                 interval.tick().await;
+                let now = Instant::now();
                 let (is_controlling, is_controlled, target, epoch) = {
                     let mut fsm = me.fsm.lock().await;
-                    if fsm.check_lease_timeout(Instant::now()) {
+                    // Sync lock-free atomic datagram activity timestamp into FocusFsm before lease check
+                    if let FocusState::Controlled { controller_peer, .. } = fsm.state {
+                        let elapsed_ns = me
+                            .now_ns()
+                            .saturating_sub(me.last_controlled_activity_ns.load(Ordering::Relaxed));
+                        if let Some(synced_instant) = now.checked_sub(Duration::from_nanos(elapsed_ns))
+                        {
+                            fsm.refresh_controlled_activity(controller_peer, synced_instant);
+                        }
+                    }
+                    if fsm.check_lease_timeout(now) {
                         warn!("Lease/Heartbeat timed out -> reclaiming LOCAL control & releasing held keys");
+                        me.clear_fast_focus_caches();
                         me.hook_ctrl.set_suppressed(false);
                         me.injector.release_all_held();
-                        if let Ok(mut guard) = me.controlled_entry.try_lock() {
-                            *guard = None;
-                        }
                     }
                     match fsm.state {
                         FocusState::Controlling {
@@ -1173,6 +1416,9 @@ impl MeshNode {
                         FocusState::Local => (false, false, None, fsm.epoch),
                     }
                 };
+                if is_controlled {
+                    me.injector.poll_desktop_health();
+                }
                 if me.is_paused() && (is_controlling || is_controlled) {
                     warn!("Node is paused while focus active -> revoking focus to LOCAL");
                     me.revoke_focus(1).await;
@@ -1180,17 +1426,29 @@ impl MeshNode {
                 }
                 if is_controlled && !me.injector.is_desktop_interactive() {
                     warn!("Local desktop became locked/non-interactive while CONTROLLED -> revoking focus back to peer");
-                    *me.controlled_entry.lock().await = None;
                     me.revoke_focus(2).await;
                 }
                 if is_controlling {
                     if let Some(peer) = target {
-                        if let Some(sess) = me.peers.read().await.get(&peer).cloned() {
+                        let conn_opt = me
+                            .fast_controlling
+                            .read()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref()
+                                    .filter(|(pid, _)| *pid == peer)
+                                    .map(|(_, c)| c.clone())
+                            });
+                        let conn_opt = match conn_opt {
+                            Some(c) => Some(c),
+                            None => me.peers.read().await.get(&peer).map(|s| s.conn.clone()),
+                        };
+                        if let Some(conn) = conn_opt {
                             let hb = Packet::Heartbeat {
                                 epoch,
                                 timestamp_us: 0,
                             };
-                            let _ = sess.conn.send_datagram(hb.to_bytes());
+                            let _ = conn.send_datagram(hb.to_bytes());
                         }
                     }
                 }
@@ -1235,7 +1493,7 @@ impl MeshNode {
                     if should_reset {
                         warn!(?dead_peers, "Active peer disconnected -> resetting focus to LOCAL");
                         fsm.force_local();
-                        *me.controlled_entry.lock().await = None;
+                        me.clear_fast_focus_caches();
                         me.hook_ctrl.set_suppressed(false);
                         me.injector.release_all_held();
                     }
@@ -1322,13 +1580,23 @@ impl MeshNode {
                 match decision {
                     FocusDecision::Granted { epoch } => {
                         info!(?from_peer, ?entry_edge, edge_ratio, "Focus granted -> CONTROLLED");
+                        if let Ok(mut g) = self.fast_controlling.write() {
+                            *g = None;
+                        }
+                        self.last_controlled_activity_ns
+                            .store(self.now_ns(), Ordering::Relaxed);
+                        if let Ok(mut g) = self.fast_controlled_by.write() {
+                            *g = Some(from_peer);
+                        }
                         self.hook_ctrl.set_suppressed(false);
-                        *self.controlled_entry.lock().await = Some((entry_edge, false, 0));
-                        let (wx, wy) = self
-                            .local_display
-                            .read()
-                            .await
-                            .entry_to_physical(entry_edge, edge_ratio);
+                        if let Ok(mut g) = self.controlled_entry.lock() {
+                            *g = Some((entry_edge, false, 0));
+                        }
+                        let (wx, wy) = {
+                            let ld = self.local_display.read().await;
+                            let rects = self.local_rects.read().await;
+                            ld.entry_to_physical_for_displays(entry_edge, edge_ratio, &rects)
+                        };
                         self.injector.inject_mouse_abs(wx, wy);
                         let _ = send_reliable(
                             conn,
@@ -1365,6 +1633,13 @@ impl MeshNode {
                 let granted = self.fsm.lock().await.on_focus_ack(target_peer, epoch);
                 if granted {
                     info!(?target_peer, "Focus ack -> CONTROLLING");
+                    if let Ok(mut g) = self.fast_controlled_by.write() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = self.fast_controlling.write() {
+                        *g = Some((target_peer, conn.clone()));
+                    }
+                    let _ = self.refresh_hook_mouse_scale().await;
                     self.injector.release_all_held();
                     self.hook_ctrl.set_suppressed(true);
                 }
@@ -1372,20 +1647,22 @@ impl MeshNode {
             Packet::FocusReject { .. } | Packet::FocusRevoke { .. } => {
                 info!("Focus revoked/rejected -> LOCAL");
                 self.fsm.lock().await.force_local();
-                *self.controlled_entry.lock().await = None;
+                self.clear_fast_focus_caches();
                 self.hook_ctrl.set_suppressed(false);
                 self.injector.release_all_held();
                 if let Some(exit_edge) = self.last_exit_edge.lock().await.take() {
-                    let (min_x, min_y, max_x, max_y) =
-                        self.local_display.read().await.physical_bounds();
-                    let mid_x = (min_x + max_x) / 2;
-                    let mid_y = (min_y + max_y) / 2;
+                    let ld = self.local_display.read().await;
+                    let rects = self.local_rects.read().await;
+                    let (rx, ry) = ld.entry_to_physical_for_displays(exit_edge, 0.5, &rects);
+                    let (min_x, min_y, max_x, max_y) = ld.physical_bounds();
                     let (rx, ry) = match exit_edge {
-                        ScreenEdge::Right => ((max_x - 23).max(min_x), mid_y),
-                        ScreenEdge::Left => ((min_x + 24).min(max_x), mid_y),
-                        ScreenEdge::Bottom => (mid_x, (max_y - 23).max(min_y)),
-                        ScreenEdge::Top => (mid_x, (min_y + 24).min(max_y)),
+                        ScreenEdge::Right => ((rx - 22).max(min_x), ry),
+                        ScreenEdge::Left => ((rx + 23).min(max_x), ry),
+                        ScreenEdge::Bottom => (rx, (ry - 22).max(min_y)),
+                        ScreenEdge::Top => (rx, (ry + 23).min(max_y)),
                     };
+                    drop(rects);
+                    drop(ld);
                     self.injector.inject_mouse_abs(rx, ry);
                 }
             }
@@ -1404,24 +1681,27 @@ impl MeshNode {
                     sess.physical_h = physical_h.max(1);
                     sess.displays = displays;
                 }
+                let _ = self.refresh_hook_mouse_scale().await;
             }
             Packet::Heartbeat { epoch, timestamp_us } => {
-                let now = Instant::now();
-                let is_controlled = {
-                    let mut fsm = self.fsm.lock().await;
-                    if fsm.refresh_controlled_activity(remote_id, now) {
-                        true
-                    } else {
-                        fsm.refresh_controlling_ack(remote_id, now);
-                        false
-                    }
-                };
-                if is_controlled {
+                let is_fast_controlled = self
+                    .fast_controlled_by
+                    .read()
+                    .map(|g| *g == Some(remote_id))
+                    .unwrap_or(false);
+                if is_fast_controlled {
+                    self.last_controlled_activity_ns
+                        .store(self.now_ns(), Ordering::Relaxed);
                     let ack = Packet::Heartbeat {
                         epoch,
                         timestamp_us,
                     };
                     let _ = conn.send_datagram(ack.to_bytes());
+                } else {
+                    self.fsm
+                        .lock()
+                        .await
+                        .refresh_controlling_ack(remote_id, Instant::now());
                 }
             }
             Packet::MouseMove { dx, dy, .. } => {
@@ -1429,14 +1709,15 @@ impl MeshNode {
                     return;
                 }
                 let active = self
-                    .fsm
-                    .lock()
-                    .await
-                    .refresh_controlled_activity(remote_id, Instant::now());
+                    .fast_controlled_by
+                    .read()
+                    .map(|g| *g == Some(remote_id))
+                    .unwrap_or(false);
                 if active {
+                    self.last_controlled_activity_ns
+                        .store(self.now_ns(), Ordering::Relaxed);
                     if !self.injector.is_desktop_interactive() {
                         warn!("Desktop locked/non-interactive during MouseMove -> revoking focus");
-                        *self.controlled_entry.lock().await = None;
                         self.revoke_focus(2).await;
                         return;
                     }
@@ -1445,49 +1726,31 @@ impl MeshNode {
                     if let Some((cx, cy)) = self.injector.cursor_pos() {
                         let return_overshoot_threshold =
                             self.return_overshoot_px.load(Ordering::Relaxed);
-                        let (px, py) = prev_pos.unwrap_or((cx, cy));
-                        let (min_x, min_y, max_x, max_y) =
-                            self.local_display.read().await.physical_bounds();
+                        let prev = prev_pos.unwrap_or((cx, cy));
                         let mut should_return = false;
+                        if let (Ok(geom_guard), Ok(mut entry_guard)) =
+                            (self.fast_local_geometry.read(), self.controlled_entry.lock())
                         {
-                            let mut entry_guard = self.controlled_entry.lock().await;
+                            let (bounds, ref rects) = *geom_guard;
                             if let Some((entry_edge, left_zone, overshoot)) = entry_guard.as_mut() {
                                 if !*left_zone {
-                                    *left_zone = match entry_edge {
-                                        ScreenEdge::Left => cx > min_x + 24,
-                                        ScreenEdge::Right => cx < max_x - 24,
-                                        ScreenEdge::Top => cy > min_y + 24,
-                                        ScreenEdge::Bottom => cy < max_y - 24,
-                                    };
+                                    *left_zone =
+                                        has_left_entry_zone(cx, cy, *entry_edge, bounds, rects);
                                 } else {
-                                    match entry_edge {
-                                        ScreenEdge::Left if cx <= min_x + 1 && dx < 0 => {
-                                            let excess = (min_x - (px + dx as i32)).max(0);
-                                            *overshoot += excess;
-                                        }
-                                        ScreenEdge::Right if cx >= max_x - 1 && dx > 0 => {
-                                            let excess = ((px + dx as i32) - max_x).max(0);
-                                            *overshoot += excess;
-                                        }
-                                        ScreenEdge::Top if cy <= min_y + 1 && dy < 0 => {
-                                            let excess = (min_y - (py + dy as i32)).max(0);
-                                            *overshoot += excess;
-                                        }
-                                        ScreenEdge::Bottom if cy >= max_y - 1 && dy > 0 => {
-                                            let excess = ((py + dy as i32) - max_y).max(0);
-                                            *overshoot += excess;
-                                        }
-                                        _ => {
-                                            let away = match entry_edge {
-                                                ScreenEdge::Left => cx > min_x + 4,
-                                                ScreenEdge::Right => cx < max_x - 4,
-                                                ScreenEdge::Top => cy > min_y + 4,
-                                                ScreenEdge::Bottom => cy < max_y - 4,
-                                            };
-                                            if away {
-                                                *overshoot = 0;
-                                            }
-                                        }
+                                    let (excess_opt, away) = evaluate_return_edge_push(
+                                        cx,
+                                        cy,
+                                        prev,
+                                        dx as i32,
+                                        dy as i32,
+                                        *entry_edge,
+                                        bounds,
+                                        rects,
+                                    );
+                                    if let Some(excess) = excess_opt {
+                                        *overshoot += excess;
+                                    } else if away {
+                                        *overshoot = 0;
                                     }
                                     should_return = *overshoot >= return_overshoot_threshold;
                                 }
@@ -1504,6 +1767,7 @@ impl MeshNode {
                                 fsm.force_local();
                                 ep
                             };
+                            self.clear_fast_focus_caches();
                             self.injector.release_all_held();
                             let _ = send_reliable(conn, &Packet::FocusRevoke { epoch, reason: 0 }).await;
                         }
@@ -1517,11 +1781,13 @@ impl MeshNode {
                     return;
                 }
                 let active = self
-                    .fsm
-                    .lock()
-                    .await
-                    .refresh_controlled_activity(remote_id, Instant::now());
+                    .fast_controlled_by
+                    .read()
+                    .map(|g| *g == Some(remote_id))
+                    .unwrap_or(false);
                 if active {
+                    self.last_controlled_activity_ns
+                        .store(self.now_ns(), Ordering::Relaxed);
                     self.injector.inject_mouse_button(button, pressed);
                 }
             }
@@ -1530,11 +1796,13 @@ impl MeshNode {
                     return;
                 }
                 let active = self
-                    .fsm
-                    .lock()
-                    .await
-                    .refresh_controlled_activity(remote_id, Instant::now());
+                    .fast_controlled_by
+                    .read()
+                    .map(|g| *g == Some(remote_id))
+                    .unwrap_or(false);
                 if active {
+                    self.last_controlled_activity_ns
+                        .store(self.now_ns(), Ordering::Relaxed);
                     self.injector.inject_mouse_scroll(dx as i32, dy as i32);
                 }
             }
@@ -1545,11 +1813,13 @@ impl MeshNode {
                     return;
                 }
                 let active = self
-                    .fsm
-                    .lock()
-                    .await
-                    .refresh_controlled_activity(remote_id, Instant::now());
+                    .fast_controlled_by
+                    .read()
+                    .map(|g| *g == Some(remote_id))
+                    .unwrap_or(false);
                 if active {
+                    self.last_controlled_activity_ns
+                        .store(self.now_ns(), Ordering::Relaxed);
                     self.injector.inject_key(hid_usage, pressed);
                 }
             }
@@ -1645,11 +1915,13 @@ async fn send_reliable_with_timeout(
     timeout: Duration,
 ) -> Result<(), NetError> {
     let bytes = pkt.to_bytes();
+    let priority = if bytes.len() <= 256 { 100 } else { 10 };
     tokio::time::timeout(timeout, async {
         let mut send = conn
             .open_uni()
             .await
             .map_err(|e| NetError::Connection(e.to_string()))?;
+        let _ = send.set_priority(priority);
         send.write_all(&bytes)
             .await
             .map_err(|e| NetError::Connection(e.to_string()))?;
@@ -2645,5 +2917,183 @@ mod tests {
             hid_usage: 0xE2,
             pressed: true,
         }));
+    }
+
+    #[tokio::test]
+    async fn fast_mouse_streaming_with_concurrent_file_transfer_and_l_shape_dual_2k() {
+        let peer_mac = [0xD1u8; 16];
+        let peer_win = [0xD2u8; 16];
+        let ctrl_mac = HookControl::new();
+        let inj_win = Arc::new(LShapeMockHal::default());
+
+        let disp_mac = PeerDisplayNode {
+            peer_id: peer_mac,
+            hostname: "MAC-RETINA".into(),
+            canvas_x: 0.0,
+            canvas_y: 0.0,
+            logical_w: 1512.0,
+            logical_h: 982.0,
+            physical_w: 1512,
+            physical_h: 982,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let disp_win = PeerDisplayNode {
+            peer_id: peer_win,
+            hostname: "DAUVETTINY".into(),
+            canvas_x: 1512.0,
+            canvas_y: 0.0,
+            logical_w: 4000.0,
+            logical_h: 2560.0,
+            physical_w: 4000,
+            physical_h: 2560,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: -1111,
+        };
+        let win_rects = vec![
+            RemoteDisplayRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor_x100: 100,
+                is_primary: true,
+            },
+            RemoteDisplayRect {
+                x: 2560,
+                y: -1111,
+                width: 1440,
+                height: 2560,
+                scale_factor_x100: 100,
+                is_primary: false,
+            },
+        ];
+
+        let mac = MeshNode::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_mac,
+            OsKind::MacOS,
+            "MAC-RETINA".into(),
+            disp_mac,
+            KeyMapMode::AltCmdSwap,
+            ctrl_mac.clone(),
+            MockInputHal::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        mac.set_mouse_speed(1.0, true).await;
+
+        let win = MeshNode::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            peer_win,
+            OsKind::Windows,
+            "DAUVETTINY".into(),
+            disp_win.clone(),
+            KeyMapMode::AltCmdSwap,
+            HookControl::new(),
+            inj_win.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        win.update_local_display(disp_win, win_rects.clone()).await;
+
+        mac.connect_peer(win.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Adaptive mouse scale must automatically detect dual-2K 4000x2560 (~1.88x)
+        let eff_scale = mac.current_effective_mouse_scale();
+        assert!(
+            eff_scale > 1.80 && eff_scale < 1.96,
+            "expected ~1.88x effective scale on HookControl, got {eff_scale}"
+        );
+
+        // Request focus at 30% -> must warp into Monitor #0 (y >= 0), NOT negative void y = -343!
+        mac.request_focus(peer_win, ScreenEdge::Left, 0.3)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let entry_pos = inj_win.cursor_pos().unwrap();
+        assert_eq!(entry_pos.0, 1);
+        assert!(
+            entry_pos.1 >= 0 && entry_pos.1 < 1440,
+            "entry y must land inside Monitor #0, got {entry_pos:?}"
+        );
+
+        // Stream fast synchronous mouse moves concurrently with a 1MB file transfer
+        let mac_file = Arc::clone(&mac);
+        let file_task = tokio::spawn(async move {
+            let big = vec![0x5Au8; 1024 * 1024];
+            mac_file.send_file(peer_win, "big.bin", &big).await.unwrap();
+        });
+        for _ in 0..50 {
+            assert!(mac.send_mouse_move_fast(55, -25));
+        }
+        assert!(mac.send_mouse_scroll_fast(0, 120));
+        file_task.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Cursor is now on Monitor #1 in upper portrait half (x >= 2560, y < 0).
+        // Move to left bezel of Monitor #1 (x = 2560, y = -500) and push left 120px -> must auto-return to Mac!
+        inj_win.inject_mouse_abs(2570, -500);
+        assert!(mac.send_mouse_move_fast(-10, 0));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(mac.send_mouse_move_fast(-120, 0));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert_eq!(win.focus_state().await, FocusState::Local);
+        assert_eq!(mac.focus_state().await, FocusState::Local);
+        assert!(!ctrl_mac.is_suppressed());
+    }
+
+    struct LShapeMockHal {
+        pos: std::sync::Mutex<(i32, i32)>,
+        rects: Vec<RemoteDisplayRect>,
+    }
+
+    impl Default for LShapeMockHal {
+        fn default() -> Self {
+            Self {
+                pos: std::sync::Mutex::new((0, 0)),
+                rects: vec![
+                    RemoteDisplayRect {
+                        x: 0,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                        scale_factor_x100: 100,
+                        is_primary: true,
+                    },
+                    RemoteDisplayRect {
+                        x: 2560,
+                        y: -1111,
+                        width: 1440,
+                        height: 2560,
+                        scale_factor_x100: 100,
+                        is_primary: false,
+                    },
+                ],
+            }
+        }
+    }
+
+    impl InputInjector for LShapeMockHal {
+        fn inject_mouse_move(&self, dx: i32, dy: i32) {
+            let mut p = self.pos.lock().unwrap();
+            *p = p2pkm_engine::clamp_point_to_rects(p.0 + dx, p.1 + dy, &self.rects);
+        }
+        fn inject_mouse_abs(&self, x: i32, y: i32) {
+            *self.pos.lock().unwrap() = p2pkm_engine::clamp_point_to_rects(x, y, &self.rects);
+        }
+        fn cursor_pos(&self) -> Option<(i32, i32)> {
+            Some(*self.pos.lock().unwrap())
+        }
+        fn inject_mouse_button(&self, _button: MouseButton, _pressed: bool) {}
+        fn inject_mouse_scroll(&self, _dx: i32, _dy: i32) {}
+        fn inject_key(&self, _hid_usage: u16, _pressed: bool) {}
+        fn release_all_held(&self) {}
     }
 }

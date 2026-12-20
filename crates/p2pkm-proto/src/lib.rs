@@ -347,6 +347,33 @@ impl Packet {
         buf.freeze()
     }
 
+    /// Fast zero-BytesMut stack encoder for hot-path 15-byte `MouseMove` datagrams.
+    #[inline(always)]
+    pub fn encode_mouse_move_fast(seq: u32, dx: i16, dy: i16, timestamp_us: u32) -> Bytes {
+        let mut buf = [0u8; 15];
+        buf[0] = MAGIC_BYTE;
+        buf[1] = PROTOCOL_VERSION;
+        buf[2] = MsgType::MouseMove as u8;
+        buf[3..7].copy_from_slice(&seq.to_be_bytes());
+        buf[7..9].copy_from_slice(&dx.to_be_bytes());
+        buf[9..11].copy_from_slice(&dy.to_be_bytes());
+        buf[11..15].copy_from_slice(&timestamp_us.to_be_bytes());
+        Bytes::copy_from_slice(&buf)
+    }
+
+    /// Fast zero-BytesMut stack encoder for hot-path 11-byte `MouseScroll` datagrams.
+    #[inline(always)]
+    pub fn encode_mouse_scroll_fast(seq: u32, dx: i16, dy: i16) -> Bytes {
+        let mut buf = [0u8; 11];
+        buf[0] = MAGIC_BYTE;
+        buf[1] = PROTOCOL_VERSION;
+        buf[2] = MsgType::MouseScroll as u8;
+        buf[3..7].copy_from_slice(&seq.to_be_bytes());
+        buf[7..9].copy_from_slice(&dx.to_be_bytes());
+        buf[9..11].copy_from_slice(&dy.to_be_bytes());
+        Bytes::copy_from_slice(&buf)
+    }
+
     pub fn decode(mut data: &[u8]) -> Result<Self, ProtoError> {
         if data.len() < 3 {
             return Err(ProtoError::TooShort {
@@ -640,6 +667,19 @@ mod tests {
             timestamp_us: 100,
         };
         assert_eq!(pkt.to_bytes().len(), 15);
+        assert_eq!(
+            Packet::encode_mouse_move_fast(1, 5, -5, 100),
+            pkt.to_bytes()
+        );
+        let scroll = Packet::MouseScroll {
+            seq: 9,
+            dx: -120,
+            dy: 240,
+        };
+        assert_eq!(
+            Packet::encode_mouse_scroll_fast(9, -120, 240),
+            scroll.to_bytes()
+        );
     }
 
     #[test]

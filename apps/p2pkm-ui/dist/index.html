@@ -223,6 +223,19 @@
       </div>
 
       <div class="form-row">
+        <label>
+          <span id="lblMouseSpeed">Tốc độ chuột điều khiển từ xa (Mouse Speed)</span>
+          <strong id="mouseSpeedVal">1.00x</strong>
+        </label>
+        <input id="mouseSpeedRange" type="range" min="0.50" max="3.50" step="0.05" value="1.00"
+               oninput="syncMouseSpeed(this.value); scheduleAutoSave();" />
+        <label class="row-inline" style="cursor:pointer; gap:8px; justify-content:flex-start; margin-top:2px;">
+          <input id="adaptiveMouseCheck" type="checkbox" checked onchange="updateMouseSpeedBadge(); scheduleAutoSave();" style="width:auto;" />
+          <span id="lblAdaptiveMouse" style="font-size:12px;">Tự động bù tỉ lệ Retina & đa màn hình 2K/4K (Auto DPI Boost)</span>
+        </label>
+      </div>
+
+      <div class="form-row">
         <label><span id="lblKeymap">Ánh xạ phím Cross-OS (Key Mapping)</span></label>
         <select id="keymapSelect" onchange="toggleCustomKeymapUI(); scheduleAutoSave();">
           <option id="optAltCmd" value="AltCmdSwap">Mac Layout — Alt ↔ Command, Win ↔ Option, giữ Ctrl (Mặc định)</option>
@@ -349,6 +362,9 @@
         settingsTitle: "Cấu hình hệ thống",
         portLabel: "Cổng mạng QUIC (Port) — áp dụng khi khởi động lại",
         overshootLabel: "Lực đẩy vượt mép màn hình (Overshoot)",
+        mouseSpeedLabel: "Tốc độ chuột điều khiển từ xa (Mouse Speed)",
+        adaptiveMouseLabel: "Tự động bù tỉ lệ Retina & đa màn hình 2K/4K (Auto DPI Boost)",
+        effectiveSuffix: "Hiệu lực",
         keymapLabel: "Ánh xạ phím Cross-OS (Key Mapping)",
         optAltCmd: "Mac Layout — Alt ↔ Command, Win ↔ Option, giữ Ctrl (Mặc định)",
         optSmart: "Smart Ergonomic (Ctrl ↔ Command giữa Win & Mac)",
@@ -410,6 +426,9 @@
         settingsTitle: "System Settings",
         portLabel: "QUIC Network Port — applied on restart",
         overshootLabel: "Edge Crossing Overshoot",
+        mouseSpeedLabel: "Remote Cursor Speed (Mouse Speed)",
+        adaptiveMouseLabel: "Auto-boost for Retina & multi-monitor 2K/4K (Auto DPI Boost)",
+        effectiveSuffix: "Effective",
         keymapLabel: "Cross-OS Key Mapping",
         optAltCmd: "Mac Layout — Alt ↔ Command, Win ↔ Option, keep Ctrl (Default)",
         optSmart: "Smart Ergonomic (Ctrl ↔ Command between Win & Mac)",
@@ -456,6 +475,7 @@
     let isPaused = false;
     let lastPeersKey = "";
     let currentServiceStatus = "unsupported";
+    let lastEffectiveMouseScale = 1.0;
 
     function updateTopPermissionsBar() {
       const bar = document.getElementById("topPermissionsBar");
@@ -532,6 +552,9 @@
       document.getElementById("lblSettingsTitle").textContent = t.settingsTitle;
       document.getElementById("lblPort").textContent = t.portLabel;
       document.getElementById("lblOvershoot").textContent = t.overshootLabel;
+      document.getElementById("lblMouseSpeed").textContent = t.mouseSpeedLabel;
+      document.getElementById("lblAdaptiveMouse").textContent = t.adaptiveMouseLabel;
+      updateMouseSpeedBadge();
       document.getElementById("lblKeymap").textContent = t.keymapLabel;
       document.getElementById("optAltCmd").textContent = t.optAltCmd;
       document.getElementById("optSmart").textContent = t.optSmart;
@@ -585,6 +608,26 @@
       document.getElementById("overshootVal").textContent = `${val} px`;
       const t = I18N[currentLang] || I18N.vi;
       document.getElementById("tipsBox").innerHTML = t.tips(val);
+    }
+
+    function updateMouseSpeedBadge() {
+      const t = I18N[currentLang] || I18N.vi;
+      const base = parseFloat(document.getElementById("mouseSpeedRange").value) || 1.0;
+      const adaptive = document.getElementById("adaptiveMouseCheck").checked;
+      const eff = (typeof lastEffectiveMouseScale === "number" && lastEffectiveMouseScale > 0)
+        ? lastEffectiveMouseScale
+        : base;
+      if (adaptive && Math.abs(eff - base) >= 0.03) {
+        document.getElementById("mouseSpeedVal").textContent = `${base.toFixed(2)}x (${t.effectiveSuffix}: ${eff.toFixed(2)}x)`;
+      } else {
+        document.getElementById("mouseSpeedVal").textContent = `${base.toFixed(2)}x`;
+      }
+    }
+
+    function syncMouseSpeed(val) {
+      const num = Math.min(3.5, Math.max(0.5, parseFloat(val) || 1.0));
+      document.getElementById("mouseSpeedRange").value = num.toFixed(2);
+      updateMouseSpeedBadge();
     }
 
     function showToast(msg) {
@@ -713,11 +756,22 @@
         sb.style.background = isPaused ? "rgba(245, 158, 11, 0.2)" : "";
         sb.style.color = isPaused ? "#fbbf24" : "";
 
+        if (typeof data.effective_mouse_scale === "number") {
+          lastEffectiveMouseScale = data.effective_mouse_scale;
+        }
         if (document.activeElement.id !== "portInput") {
           document.getElementById("portInput").value = data.config.listen_port;
         }
         if (document.activeElement.id !== "overshootInput" && document.activeElement.id !== "overshootRange") {
           syncOvershoot(data.config.overshoot_px);
+        }
+        if (document.activeElement.id !== "adaptiveMouseCheck" && typeof data.config.adaptive_mouse_speed === "boolean") {
+          document.getElementById("adaptiveMouseCheck").checked = data.config.adaptive_mouse_speed;
+        }
+        if (document.activeElement.id !== "mouseSpeedRange") {
+          syncMouseSpeed(typeof data.config.mouse_speed === "number" ? data.config.mouse_speed : 1.0);
+        } else {
+          updateMouseSpeedBadge();
         }
         if (document.activeElement.id !== "allowOutgoingCheck" && typeof data.config.allow_outgoing === "boolean") {
           document.getElementById("allowOutgoingCheck").checked = data.config.allow_outgoing;
@@ -855,6 +909,8 @@
       const t = I18N[currentLang] || I18N.vi;
       const listen_port = parseInt(document.getElementById("portInput").value, 10) || 51999;
       const overshoot_px = parseInt(document.getElementById("overshootInput").value, 10) || 100;
+      const mouse_speed = Math.min(3.5, Math.max(0.5, parseFloat(document.getElementById("mouseSpeedRange").value) || 1.0));
+      const adaptive_mouse_speed = document.getElementById("adaptiveMouseCheck").checked;
       const keymap_mode = document.getElementById("keymapSelect").value;
       const allow_outgoing = document.getElementById("allowOutgoingCheck").checked;
       const launch_at_login = document.getElementById("launchAtLoginCheck").checked;
@@ -873,6 +929,8 @@
         await invoke("save_config", {
           listenPort: listen_port,
           overshootPx: overshoot_px,
+          mouseSpeed: mouse_speed,
+          adaptiveMouseSpeed: adaptive_mouse_speed,
           keymapMode: keymap_mode,
           customKeymap: custom_keymap,
           allowOutgoing: allow_outgoing,
@@ -882,7 +940,16 @@
         await fetch("/api/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ listen_port, overshoot_px, keymap_mode, custom_keymap, allow_outgoing, launch_at_login })
+          body: JSON.stringify({
+            listen_port,
+            overshoot_px,
+            mouse_speed,
+            adaptive_mouse_speed,
+            keymap_mode,
+            custom_keymap,
+            allow_outgoing,
+            launch_at_login
+          })
         });
       }
       if (!silent) showToast(t.toastSaved);

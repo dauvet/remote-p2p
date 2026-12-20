@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 51999;
 pub const DEFAULT_OVERSHOOT_PX: i32 = 100;
+pub const DEFAULT_MOUSE_SPEED: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +39,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_mouse_speed() -> f32 {
+    DEFAULT_MOUSE_SPEED
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -45,6 +50,12 @@ pub struct AppConfig {
     pub listen_port: u16,
     /// Pixels of cursor push past screen edge before switching (default: 100px).
     pub overshoot_px: i32,
+    /// Outgoing remote cursor speed multiplier (default: 1.0, range: 0.5..3.5).
+    #[serde(default = "default_mouse_speed")]
+    pub mouse_speed: f32,
+    /// Automatically boosts outgoing cursor speed when controlling high-res / multi-monitor 2K/4K peers.
+    #[serde(default = "default_true")]
+    pub adaptive_mouse_speed: bool,
     #[serde(default = "default_true")]
     pub allow_outgoing: bool,
     #[serde(default)]
@@ -66,6 +77,8 @@ impl Default for AppConfig {
             language: Language::Vi,
             listen_port: DEFAULT_LISTEN_PORT,
             overshoot_px: DEFAULT_OVERSHOOT_PX,
+            mouse_speed: DEFAULT_MOUSE_SPEED,
+            adaptive_mouse_speed: true,
             allow_outgoing: true,
             launch_at_login: false,
             paused: false,
