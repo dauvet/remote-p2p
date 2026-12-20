@@ -285,6 +285,31 @@ extern "C" fn event_tap_callback(
         }
     }
 
+    // Configurable Pause/Resume Hotkey checked BEFORE suppression (KeyDown=10, KeyUp=11)
+    if event_type == 10 || event_type == 11 {
+        let kc = unsafe { CGEventGetIntegerValueField(event, EventField::KEYBOARD_EVENT_KEYCODE) }
+            as u16;
+        if let Some(hid) = mac_keycode_to_hid(kc) {
+            let flags = CGEventFlags::from_bits_truncate(unsafe { CGEventGetFlags(event) });
+            let ctrl = flags.contains(CGEventFlags::CGEventFlagControl);
+            let alt = flags.contains(CGEventFlags::CGEventFlagAlternate);
+            let shift = flags.contains(CGEventFlags::CGEventFlagShift);
+            let meta = flags.contains(CGEventFlags::CGEventFlagCommand);
+            let (triggered, swallow) =
+                ctx.ctrl
+                    .check_pause_hotkey(hid, event_type == 10, ctrl, alt, shift, meta);
+            if triggered {
+                if let Ok(mut p) = ctx.prod.try_lock() {
+                    let _ = p.push(RawInputEvent::PauseHotkey);
+                }
+                ctx.ctrl.notify_input();
+            }
+            if swallow {
+                return std::ptr::null_mut();
+            }
+        }
+    }
+
     let mut pass_through_modifier_up = false;
     let mut pushed = false;
     let suppressed = ctx.ctrl.is_suppressed();

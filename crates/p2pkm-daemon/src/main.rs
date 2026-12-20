@@ -238,6 +238,7 @@ async fn main() {
     node.set_paused(cfg.paused);
     node.set_mouse_speed(cfg.mouse_speed, cfg.adaptive_mouse_speed)
         .await;
+    hook_ctrl.set_pause_hotkey_str(&cfg.pause_hotkey);
     let outgoing_overshoot_limit = Arc::new(AtomicI32::new(cfg.overshoot_px));
     let manual_peers: Vec<SocketAddr> = cfg
         .manual_peers
@@ -255,7 +256,7 @@ async fn main() {
         Arc::clone(&desktop),
         local_node.clone(),
         Arc::clone(&config_state),
-        config_path,
+        config_path.clone(),
         Arc::clone(&outgoing_overshoot_limit),
     );
 
@@ -447,6 +448,25 @@ async fn main() {
                     outgoing_overshoot = 0;
                     unpark_cursor();
                     node.revoke_focus(1).await;
+                }
+                RawInputEvent::PauseHotkey => {
+                    let next = !node.is_paused();
+                    node.set_paused(next);
+                    if next {
+                        pending_move = None;
+                        pending_scroll = None;
+                        outgoing_overshoot = 0;
+                        unpark_cursor();
+                        node.revoke_focus(1).await;
+                    }
+                    {
+                        let mut cfg_w = config_state.write().await;
+                        if cfg_w.paused != next {
+                            cfg_w.paused = next;
+                            let _ = cfg_w.save_to(&config_path);
+                        }
+                    }
+                    info!(paused = next, "Toggled daemon pause state via hotkey");
                 }
                 RawInputEvent::MouseButton { pressed: true, .. } if !is_suppressed => {
                     node.preempt_if_controlled().await;

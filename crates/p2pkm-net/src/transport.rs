@@ -1168,7 +1168,7 @@ impl MeshNode {
                 )
                 .await;
             }
-            RawInputEvent::PanicHotkey => {}
+            RawInputEvent::PanicHotkey | RawInputEvent::PauseHotkey => {}
         }
     }
 

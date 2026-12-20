@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for Remote P2P Mesh window",
-  "windows": ["main"],
+  "windows": ["main", "osd"],
   "permissions": ["core:default"]
 }

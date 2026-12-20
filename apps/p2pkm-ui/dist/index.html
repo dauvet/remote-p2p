@@ -326,6 +326,15 @@
       </div>
 
       <div class="form-row">
+        <label id="lblPauseHotkey" for="pauseHotkeyInput">Phím tắt Tạm dừng / Tiếp tục (Pause Hotkey)</label>
+        <div class="row-inline">
+          <input id="pauseHotkeyInput" type="text" readonly placeholder="Ctrl+Alt+P" style="cursor:pointer; font-family:monospace; font-weight:700;" onclick="startHotkeyRecord()" />
+          <button id="recordHotkeyBtn" type="button" onclick="startHotkeyRecord()" style="white-space:nowrap;">⌨️ Ghi phím</button>
+          <button id="clearHotkeyBtn" type="button" class="secondary" onclick="clearPauseHotkey()" style="white-space:nowrap;">Xóa</button>
+        </div>
+      </div>
+
+      <div class="form-row">
         <label class="row-inline" style="cursor:pointer; gap:8px; justify-content:flex-start;">
           <input id="launchAtLoginCheck" type="checkbox" onchange="scheduleAutoSave()" style="width:auto;" />
           <span id="lblLaunchAtLogin">Tự khởi động khi đăng nhập (Launch at Login)</span>
@@ -392,6 +401,11 @@
         toastResumed: "Đã tiếp tục P2P Remote!",
         allowOutgoingLabel: "Cho phép máy này điều khiển máy khác (Outgoing Control)",
         launchAtLoginLabel: "Tự khởi động khi đăng nhập (Launch at Login)",
+        pauseHotkeyLabel: "Phím tắt Tạm dừng / Tiếp tục (Pause Hotkey)",
+        recordHotkeyBtn: "⌨️ Ghi phím",
+        clearHotkeyBtn: "Xóa",
+        hotkeyPressPrompt: "Nhấn tổ hợp phím... (Esc để hủy)",
+        hotkeyDisabledPlaceholder: "Chưa gán (Tắt)",
         axWarning: "⚠️ Thiếu quyền Accessibility (Trợ năng): Đã khóa chiều điều khiển đi từ máy này để tránh lỗi điều khiển song song 2 máy. Hãy cấp quyền cho app trong System Settings → Privacy & Security → Accessibility rồi mở lại app.",
         axGrantBtn: "🔓 Xin quyền & Mở cài đặt Accessibility",
         toastAxOpened: "Đã mở trang Privacy & Security → Accessibility. Hãy bật quyền cho P2P Remote!",
@@ -403,7 +417,7 @@
         uninstallSvcBtn: "Gỡ Service",
         toastInstallSvc: "Đang mở UAC để cài đặt & khởi động Windows Service...",
         toastUninstallSvc: "Đang mở UAC để gỡ bỏ Windows Service...",
-        tips: (px) => `<strong>Mẹo sử dụng:</strong><br/>• Đẩy chuột vượt mép màn hình <strong>${px}px</strong> để chuyển sang máy kế bên.<br/>• Kéo ngược lại vượt mép âm <strong>${px}px</strong> để tự động quay về.<br/>• Phím thoát khẩn cấp: <code>Ctrl+Alt+Shift+Esc</code> (Win) hoặc <code>Cmd+Opt+Ctrl+Esc</code> (Mac).`
+        tips: (px, hk) => `<strong>Mẹo sử dụng:</strong><br/>• Đẩy chuột vượt mép màn hình <strong>${px}px</strong> để chuyển sang máy kế bên.<br/>• Kéo ngược lại vượt mép âm <strong>${px}px</strong> để tự động quay về.<br/>• Phím tắt Tạm dừng / Tiếp tục: <code>${hk || "Chưa gán"}</code>.<br/>• Phím thoát khẩn cấp: <code>Ctrl+Alt+Shift+Esc</code> (Win) hoặc <code>Cmd+Opt+Ctrl+Esc</code> (Mac).`
       },
       en: {
         langBtn: "🌐 English",
@@ -456,6 +470,11 @@
         toastResumed: "P2P Remote resumed!",
         allowOutgoingLabel: "Allow this machine to control peers (Outgoing Control)",
         launchAtLoginLabel: "Launch at Login (Start automatically on sign-in)",
+        pauseHotkeyLabel: "Pause / Resume Hotkey",
+        recordHotkeyBtn: "⌨️ Record",
+        clearHotkeyBtn: "Clear",
+        hotkeyPressPrompt: "Press key combo... (Esc to cancel)",
+        hotkeyDisabledPlaceholder: "Disabled (None)",
         axWarning: "⚠️ Missing Accessibility Permission: Outgoing control from this machine is locked to prevent dual-cursor mirroring. Grant Accessibility permission in System Settings → Privacy & Security → Accessibility and relaunch.",
         axGrantBtn: "🔓 Request & Open Accessibility Settings",
         toastAxOpened: "Opened Privacy & Security → Accessibility. Please enable P2P Remote!",
@@ -467,7 +486,7 @@
         uninstallSvcBtn: "Uninstall Service",
         toastInstallSvc: "Requesting UAC to install & start Windows Service...",
         toastUninstallSvc: "Requesting UAC to uninstall Windows Service...",
-        tips: (px) => `<strong>Quick Tips:</strong><br/>• Push cursor <strong>${px}px</strong> past the screen edge to switch to the adjacent machine.<br/>• Push back <strong>${px}px</strong> past the edge to return.<br/>• Emergency Panic Hotkey: <code>Ctrl+Alt+Shift+Esc</code> (Win) or <code>Cmd+Opt+Ctrl+Esc</code> (Mac).`
+        tips: (px, hk) => `<strong>Quick Tips:</strong><br/>• Push cursor <strong>${px}px</strong> past the screen edge to switch to the adjacent machine.<br/>• Push back <strong>${px}px</strong> past the edge to return.<br/>• Pause / Resume Hotkey: <code>${hk || "Disabled"}</code>.<br/>• Emergency Panic Hotkey: <code>Ctrl+Alt+Shift+Esc</code> (Win) or <code>Cmd+Opt+Ctrl+Esc</code> (Mac).`
       }
     };
 
@@ -476,6 +495,105 @@
     let lastPeersKey = "";
     let currentServiceStatus = "unsupported";
     let lastEffectiveMouseScale = 1.0;
+    let recordingHotkey = false;
+    let savedPauseHotkey = "Ctrl+Alt+P";
+
+    function keyEventToHotkeyName(e) {
+      const code = e.code || "";
+      if (code.startsWith("Key") && code.length === 4) return code.slice(3);
+      if (code.startsWith("Digit") && code.length === 6) return code.slice(5);
+      if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+      const map = {
+        Space: "Space",
+        Enter: "Enter",
+        Tab: "Tab",
+        Backspace: "Backspace",
+        Delete: "Delete",
+        Insert: "Insert",
+        Home: "Home",
+        End: "End",
+        PageUp: "PageUp",
+        PageDown: "PageDown",
+        ScrollLock: "ScrollLock",
+        Pause: "Pause",
+        PrintScreen: "PrintScreen",
+        ArrowUp: "Up",
+        ArrowDown: "Down",
+        ArrowLeft: "Left",
+        ArrowRight: "Right",
+        Minus: "-",
+        Equal: "=",
+        BracketLeft: "[",
+        BracketRight: "]",
+        Backslash: "\\",
+        Semicolon: ";",
+        Quote: "'",
+        Backquote: "`",
+        Comma: ",",
+        Period: ".",
+        Slash: "/"
+      };
+      return map[code] || null;
+    }
+
+    function stopHotkeyRecord(restore) {
+      recordingHotkey = false;
+      window.removeEventListener("keydown", onHotkeyKeyDown, true);
+      const inp = document.getElementById("pauseHotkeyInput");
+      if (inp) {
+        inp.style.borderColor = "";
+        if (restore) inp.value = savedPauseHotkey;
+      }
+    }
+
+    function onHotkeyKeyDown(e) {
+      if (!recordingHotkey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (["Control", "Alt", "Shift", "Meta", "OS"].includes(e.key)) {
+        return;
+      }
+      if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        stopHotkeyRecord(true);
+        return;
+      }
+      const mainKey = keyEventToHotkeyName(e);
+      if (!mainKey) return;
+      const parts = [];
+      if (e.ctrlKey) parts.push("Ctrl");
+      if (e.altKey) parts.push("Alt");
+      if (e.shiftKey) parts.push("Shift");
+      if (e.metaKey) parts.push(navigator.platform.toLowerCase().includes("mac") ? "Cmd" : "Win");
+      parts.push(mainKey);
+      savedPauseHotkey = parts.join("+");
+      const inp = document.getElementById("pauseHotkeyInput");
+      if (inp) inp.value = savedPauseHotkey;
+      stopHotkeyRecord(false);
+      saveConfig(false);
+    }
+
+    function startHotkeyRecord() {
+      const t = I18N[currentLang] || I18N.vi;
+      const inp = document.getElementById("pauseHotkeyInput");
+      if (!inp) return;
+      if (recordingHotkey) {
+        stopHotkeyRecord(true);
+        return;
+      }
+      recordingHotkey = true;
+      inp.value = t.hotkeyPressPrompt;
+      inp.style.borderColor = "var(--accent)";
+      inp.focus();
+      window.addEventListener("keydown", onHotkeyKeyDown, true);
+    }
+
+    function clearPauseHotkey() {
+      stopHotkeyRecord(false);
+      savedPauseHotkey = "";
+      const inp = document.getElementById("pauseHotkeyInput");
+      if (inp) inp.value = "";
+      saveConfig(false);
+    }
 
     function updateTopPermissionsBar() {
       const bar = document.getElementById("topPermissionsBar");
@@ -565,12 +683,16 @@
       document.getElementById("addRuleBtn").textContent = t.addRule;
       document.getElementById("lblAllowOutgoing").textContent = t.allowOutgoingLabel;
       document.getElementById("lblLaunchAtLogin").textContent = t.launchAtLoginLabel;
+      document.getElementById("lblPauseHotkey").textContent = t.pauseHotkeyLabel;
+      document.getElementById("recordHotkeyBtn").textContent = t.recordHotkeyBtn;
+      document.getElementById("clearHotkeyBtn").textContent = t.clearHotkeyBtn;
+      document.getElementById("pauseHotkeyInput").placeholder = t.hotkeyDisabledPlaceholder;
       document.getElementById("axWarningText").textContent = t.axWarning;
       document.getElementById("axGrantBtn").textContent = t.axGrantBtn;
       updateWinServiceUi();
       document.getElementById("saveBtn").textContent = t.saveBtn;
       const px = document.getElementById("overshootInput").value || 100;
-      document.getElementById("tipsBox").innerHTML = t.tips(px);
+      document.getElementById("tipsBox").innerHTML = t.tips(px, savedPauseHotkey);
       renderCustomRules();
       lastPeersKey = ""; // force peer list label refresh
     }
@@ -607,7 +729,7 @@
       document.getElementById("overshootInput").value = val;
       document.getElementById("overshootVal").textContent = `${val} px`;
       const t = I18N[currentLang] || I18N.vi;
-      document.getElementById("tipsBox").innerHTML = t.tips(val);
+      document.getElementById("tipsBox").innerHTML = t.tips(val, savedPauseHotkey);
     }
 
     function updateMouseSpeedBadge() {
@@ -779,6 +901,14 @@
         if (document.activeElement.id !== "launchAtLoginCheck" && typeof data.config.launch_at_login === "boolean") {
           document.getElementById("launchAtLoginCheck").checked = data.config.launch_at_login;
         }
+        if (!recordingHotkey && typeof data.config.pause_hotkey === "string") {
+          if (savedPauseHotkey !== data.config.pause_hotkey) {
+            savedPauseHotkey = data.config.pause_hotkey;
+            const px = document.getElementById("overshootInput").value || 100;
+            document.getElementById("tipsBox").innerHTML = t.tips(px, savedPauseHotkey);
+          }
+          document.getElementById("pauseHotkeyInput").value = data.config.pause_hotkey;
+        }
         const axBanner = document.getElementById("axWarningBanner");
         axBanner.style.display = data.accessibility_ok === false ? "flex" : "none";
         if (typeof data.service_status === "string") {
@@ -914,6 +1044,8 @@
       const keymap_mode = document.getElementById("keymapSelect").value;
       const allow_outgoing = document.getElementById("allowOutgoingCheck").checked;
       const launch_at_login = document.getElementById("launchAtLoginCheck").checked;
+      const pause_hotkey = recordingHotkey ? savedPauseHotkey : (document.getElementById("pauseHotkeyInput").value || "").trim();
+      savedPauseHotkey = pause_hotkey;
       const custom_keymap = {
         win_ctrl_to_mac: document.getElementById("winCtrlToMac").value,
         win_alt_to_mac: document.getElementById("winAltToMac").value,
@@ -934,7 +1066,8 @@
           keymapMode: keymap_mode,
           customKeymap: custom_keymap,
           allowOutgoing: allow_outgoing,
-          launchAtLogin: launch_at_login
+          launchAtLogin: launch_at_login,
+          pauseHotkey: pause_hotkey
         });
       } else {
         await fetch("/api/config", {
@@ -948,7 +1081,8 @@
             keymap_mode,
             custom_keymap,
             allow_outgoing,
-            launch_at_login
+            launch_at_login,
+            pause_hotkey
           })
         });
       }

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_LISTEN_PORT: u16 = 51999;
 pub const DEFAULT_OVERSHOOT_PX: i32 = 100;
 pub const DEFAULT_MOUSE_SPEED: f32 = 1.0;
+pub const DEFAULT_PAUSE_HOTKEY: &str = "Ctrl+Alt+P";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,6 +44,10 @@ fn default_mouse_speed() -> f32 {
     DEFAULT_MOUSE_SPEED
 }
 
+fn default_pause_hotkey() -> String {
+    DEFAULT_PAUSE_HOTKEY.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -62,6 +67,8 @@ pub struct AppConfig {
     pub launch_at_login: bool,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default = "default_pause_hotkey")]
+    pub pause_hotkey: String,
     pub keymap_mode: KeyMapMode,
     #[serde(default)]
     pub custom_keymap: CustomKeyMap,
@@ -82,6 +89,7 @@ impl Default for AppConfig {
             allow_outgoing: true,
             launch_at_login: false,
             paused: false,
+            pause_hotkey: default_pause_hotkey(),
             keymap_mode: KeyMapMode::AltCmdSwap,
             custom_keymap: CustomKeyMap::default(),
             manual_peers: Vec::new(),
@@ -184,6 +192,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.listen_port, 51999);
         assert_eq!(cfg.overshoot_px, 100);
+        assert_eq!(cfg.pause_hotkey, DEFAULT_PAUSE_HOTKEY);
         assert_eq!(cfg.keymap_mode, KeyMapMode::AltCmdSwap);
     }
 

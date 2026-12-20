@@ -55,6 +55,7 @@ struct ConfigUpdateReq {
     custom_keymap: Option<CustomKeyMap>,
     allow_outgoing: Option<bool>,
     launch_at_login: Option<bool>,
+    pause_hotkey: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +253,9 @@ pub fn spawn_web_ui(
                             }
                             if let Some(lal) = upd.launch_at_login {
                                 cfg.launch_at_login = lal;
+                            }
+                            if let Some(hk) = upd.pause_hotkey {
+                                cfg.pause_hotkey = hk.trim().to_string();
                             }
                             overshoot_limit.store(cfg.overshoot_px, Ordering::Relaxed);
                             node.set_return_overshoot_px(cfg.overshoot_px);

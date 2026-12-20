@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::image::Image;
@@ -100,6 +100,7 @@ fn os_label(os: OsKind) -> &'static str {
 
 struct AppState {
     node: Arc<MeshNode>,
+    hook_ctrl: Arc<HookControl>,
     desktop: Arc<RwLock<VirtualDesktop>>,
     local_node: Arc<RwLock<PeerDisplayNode>>,
     local_rects: Arc<RwLock<Vec<p2pkm_proto::RemoteDisplayRect>>>,
@@ -109,6 +110,128 @@ struct AppState {
     allow_outgoing: Arc<AtomicBool>,
     pause_menu: Arc<std::sync::Mutex<Option<MenuItem<tauri::Wry>>>>,
     tray_icon: Arc<std::sync::Mutex<Option<TrayIcon<tauri::Wry>>>>,
+}
+
+static OSD_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn init_osd_window(app: &tauri::AppHandle) {
+    if app.get_webview_window("osd").is_some() {
+        return;
+    }
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "osd",
+        tauri::WebviewUrl::App("osd.html".into()),
+    )
+    .title("P2P Remote Status")
+    .inner_size(560.0, 160.0)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .shadow(false)
+    .visible(false);
+
+    if let Ok(win) = builder.build() {
+        let _ = win.set_ignore_cursor_events(true);
+        #[cfg(target_os = "windows")]
+        if let Ok(hwnd) = win.hwnd() {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+            };
+            unsafe {
+                let h = HWND(hwnd.0);
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                let new_ex = ex
+                    | (WS_EX_NOACTIVATE.0 as isize)
+                    | (WS_EX_TRANSPARENT.0 as isize)
+                    | (WS_EX_TOOLWINDOW.0 as isize);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex);
+            }
+        }
+    }
+}
+
+fn show_status_osd(app: &tauri::AppHandle, paused: bool, is_vi: bool) {
+    let gen = OSD_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let label = match (paused, is_vi) {
+        (true, true) => "⏸ TẠM DỪNG",
+        (false, true) => "▶ ĐANG CHẠY",
+        (true, false) => "⏸ PAUSED",
+        (false, false) => "▶ ACTIVE",
+    };
+
+    let app_show = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        init_osd_window(&app_show);
+        if let Some(win) = app_show.get_webview_window("osd") {
+            let _ = win.set_ignore_cursor_events(true);
+            if let Ok(Some(mon)) = app_show.primary_monitor() {
+                let sf = mon.scale_factor();
+                let pos = mon.position();
+                let size = mon.size();
+                let w_phys = (560.0 * sf) as i32;
+                let h_phys = (160.0 * sf) as i32;
+                let x = pos.x + (size.width as i32 - w_phys) / 2;
+                let y = pos.y + (size.height as i32 - h_phys) / 2;
+                let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+            }
+            let js = format!(
+                "if (window.showOsd) window.showOsd({}, {:?});",
+                if paused { "true" } else { "false" },
+                label
+            );
+            let _ = win.eval(&js);
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(hwnd) = win.hwnd() {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+                        SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+                    };
+                    unsafe {
+                        let h = HWND(hwnd.0);
+                        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                        let _ = SetWindowPos(
+                            h,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                        );
+                    }
+                } else {
+                    let _ = win.show();
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = win.show();
+            }
+        }
+    });
+
+    let app_hide = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1050));
+        if OSD_GENERATION.load(Ordering::SeqCst) == gen {
+            let app_hide2 = app_hide.clone();
+            let _ = app_hide.run_on_main_thread(move || {
+                if OSD_GENERATION.load(Ordering::SeqCst) == gen {
+                    if let Some(win) = app_hide2.get_webview_window("osd") {
+                        let _ = win.hide();
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[derive(Serialize)]
@@ -440,6 +563,7 @@ async fn save_config(
     custom_keymap: Option<CustomKeyMap>,
     allow_outgoing: Option<bool>,
     launch_at_login: Option<bool>,
+    pause_hotkey: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let mut cfg = state.config.write().await;
@@ -468,6 +592,11 @@ async fn save_config(
             }
         }
         cfg.launch_at_login = lal;
+    }
+    if let Some(hk) = pause_hotkey {
+        let trimmed = hk.trim().to_string();
+        state.hook_ctrl.set_pause_hotkey_str(&trimmed);
+        cfg.pause_hotkey = trimmed;
     }
     state
         .overshoot_limit
@@ -527,23 +656,28 @@ async fn trigger_panic(state: tauri::State<'_, AppState>) -> Result<(), String> 
 }
 
 #[tauri::command]
-async fn toggle_pause(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+async fn toggle_pause(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
     let next = !state.node.is_paused();
     state.node.set_paused(next);
     if next {
         unpark_cursor();
         state.node.revoke_focus(1).await;
     }
-    {
+    let is_vi = {
         let mut cfg = state.config.write().await;
         if cfg.paused != next {
             cfg.paused = next;
             let _ = cfg.save_to(&state.config_path);
         }
-    }
+        cfg.language == Language::Vi
+    };
     let menu_opt = state.pause_menu.lock().ok().and_then(|g| g.clone());
     let tray_opt = state.tray_icon.lock().ok().and_then(|g| g.clone());
     update_tray_visuals(tray_opt.as_ref(), menu_opt.as_ref(), next, false);
+    show_status_osd(&app, next, is_vi);
     std::thread::spawn(move || {
         let _ = post_local_service_pause(Some(next));
     });
@@ -910,10 +1044,21 @@ fn post_local_service_pause(explicit: Option<bool>) -> Option<bool> {
     val.get("paused").and_then(|v| v.as_bool())
 }
 
-fn query_local_service_paused() -> Option<bool> {
+fn query_local_service_status() -> Option<(bool, bool)> {
     let body = local_service_http("GET", "/api/state", None)?;
     let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    val.get("paused").and_then(|v| v.as_bool())
+    let paused = val.get("paused").and_then(|v| v.as_bool())?;
+    let is_vi = val
+        .get("config")
+        .and_then(|c| c.get("language"))
+        .and_then(|l| l.as_str())
+        .map(|s| s.eq_ignore_ascii_case("vi"))
+        .unwrap_or(true);
+    Some((paused, is_vi))
+}
+
+fn query_local_service_paused() -> Option<bool> {
+    query_local_service_status().map(|(p, _)| p)
 }
 
 fn is_service_daemon_running() -> bool {
@@ -938,6 +1083,7 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
             let initial_paused = query_local_service_paused().unwrap_or(false);
             let service_paused = Arc::new(AtomicBool::new(initial_paused));
 
+            init_osd_window(app.handle());
             let app_handle = app.handle().clone();
             #[cfg(target_os = "windows")]
             {
@@ -1055,11 +1201,16 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
                         let t_slot = Arc::clone(&tray_ev);
                         let p_item = pause_ev.clone();
                         let p_flag = Arc::clone(&paused_ev);
+                        let app_osd = app.clone();
                         std::thread::spawn(move || {
                             if let Some(next) = post_local_service_pause(None) {
                                 p_flag.store(next, Ordering::Relaxed);
                                 let t = t_slot.lock().ok().and_then(|g| g.clone());
                                 update_tray_visuals(t.as_ref(), Some(&p_item), next, true);
+                                let is_vi = query_local_service_status()
+                                    .map(|(_, vi)| vi)
+                                    .unwrap_or(true);
+                                show_status_osd(&app_osd, next, is_vi);
                                 info!(paused = next, "Toggled P2P Remote Service pause state from tray");
                             }
                         });
@@ -1079,19 +1230,21 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
                 *g = Some(tray);
             }
 
-            // Keep tray icon/tooltip/menu synchronized when pause is toggled from the Web UI
+            // Keep tray icon/tooltip/menu synchronized and show OSD when pause is toggled from Web UI or Hotkey
             let tray_sync = Arc::clone(&tray_slot);
             let pause_sync = pause.clone();
             let paused_sync = Arc::clone(&service_paused);
+            let app_osd_sync = app.handle().clone();
             std::thread::Builder::new()
                 .name("p2premote-tray-sync".into())
                 .spawn(move || loop {
-                    std::thread::sleep(Duration::from_secs(1));
-                    if let Some(remote_paused) = query_local_service_paused() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if let Some((remote_paused, is_vi)) = query_local_service_status() {
                         let prev = paused_sync.swap(remote_paused, Ordering::Relaxed);
                         if prev != remote_paused {
                             let t = tray_sync.lock().ok().and_then(|g| g.clone());
                             update_tray_visuals(t.as_ref(), Some(&pause_sync), remote_paused, true);
+                            show_status_osd(&app_osd_sync, remote_paused, is_vi);
                         }
                     }
                 })
@@ -1099,9 +1252,11 @@ fn run_service_client_ui(context: tauri::Context<tauri::Wry>) {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .run(context)
@@ -1123,6 +1278,7 @@ fn run_embedded_daemon() {
         custom_keymap: Option<CustomKeyMap>,
         allow_outgoing: Option<bool>,
         launch_at_login: Option<bool>,
+        pause_hotkey: Option<String>,
     }
     #[derive(Deserialize)]
     struct PlacementReq {
@@ -1203,6 +1359,7 @@ fn run_embedded_daemon() {
     node.set_return_overshoot_px(cfg.overshoot_px);
     node.set_paused(cfg.paused);
     rt.block_on(node.set_mouse_speed(cfg.mouse_speed, cfg.adaptive_mouse_speed));
+    hook_ctrl.set_pause_hotkey_str(&cfg.pause_hotkey);
     rt.block_on(node.set_key_map(cfg.keymap_mode, cfg.custom_keymap.clone()));
     rt.block_on(node.update_local_display(local_node_init, local_rects_init));
 
@@ -1218,6 +1375,7 @@ fn run_embedded_daemon() {
         let http_cfg_path = config_path.clone();
         let http_overshoot = Arc::clone(&overshoot_limit);
         let http_allow_out = Arc::clone(&allow_outgoing);
+        let http_hook = Arc::clone(&hook_ctrl);
 
         tokio::spawn(async move {
             let Ok(listener) = TcpListener::bind("127.0.0.1:51998").await else {
@@ -1237,6 +1395,7 @@ fn run_embedded_daemon() {
                 let cp = http_cfg_path.clone();
                 let ov = Arc::clone(&http_overshoot);
                 let ao = Arc::clone(&http_allow_out);
+                let hk = Arc::clone(&http_hook);
 
                 tokio::spawn(async move {
                     let mut req_buf = Vec::with_capacity(4096);
@@ -1369,6 +1528,11 @@ fn run_embedded_daemon() {
                                         }
                                     }
                                     cfg_w.launch_at_login = lal;
+                                }
+                                if let Some(hks) = upd.pause_hotkey {
+                                    let trimmed = hks.trim().to_string();
+                                    hk.set_pause_hotkey_str(&trimmed);
+                                    cfg_w.pause_hotkey = trimmed;
                                 }
                                 ov.store(cfg_w.overshoot_px, Ordering::Relaxed);
                                 n.set_return_overshoot_px(cfg_w.overshoot_px);
@@ -1646,6 +1810,25 @@ fn run_embedded_daemon() {
                         unpark_cursor();
                         node.revoke_focus(1).await;
                     }
+                    RawInputEvent::PauseHotkey => {
+                        let next = !node.is_paused();
+                        node.set_paused(next);
+                        if next {
+                            pending_move = None;
+                            pending_scroll = None;
+                            outgoing_overshoot = 0;
+                            unpark_cursor();
+                            node.revoke_focus(1).await;
+                        }
+                        {
+                            let mut cfg_w = config_state.write().await;
+                            if cfg_w.paused != next {
+                                cfg_w.paused = next;
+                                let _ = cfg_w.save_to(&config_path);
+                            }
+                        }
+                        info!(paused = next, "Toggled P2P Remote service daemon pause via hotkey");
+                    }
                     RawInputEvent::MouseButton { pressed: true, .. } if !is_suppressed => {
                         node.preempt_if_controlled().await;
                     }
@@ -1828,16 +2011,31 @@ fn main() {
     rt.block_on(node.update_local_display(local_node_init.clone(), local_rects_init));
     node.set_return_overshoot_px(cfg.overshoot_px);
     node.set_paused(cfg.paused);
+    hook_ctrl.set_pause_hotkey_str(&cfg.pause_hotkey);
     rt.block_on(node.set_key_map(cfg.keymap_mode, cfg.custom_keymap.clone()));
 
     let config_state = Arc::new(RwLock::new(cfg.clone()));
     let allow_outgoing = Arc::new(AtomicBool::new(cfg.allow_outgoing));
     let port = node.local_addr().port();
 
+    let pause_menu: Arc<std::sync::Mutex<Option<MenuItem<tauri::Wry>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let pause_menu_setup = Arc::clone(&pause_menu);
+    let pause_menu_bg = Arc::clone(&pause_menu);
+    let tray_icon: Arc<std::sync::Mutex<Option<TrayIcon<tauri::Wry>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tray_icon_setup = Arc::clone(&tray_icon);
+    let tray_icon_bg = Arc::clone(&tray_icon);
+    let app_handle_slot: Arc<std::sync::Mutex<Option<tauri::AppHandle>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let app_handle_setup = Arc::clone(&app_handle_slot);
+    let app_handle_bg = Arc::clone(&app_handle_slot);
+
     // Start mDNS, manual peers, clipboard, and OS hook inside Tokio runtime
     let node_bg = Arc::clone(&node);
     let desktop_bg = Arc::clone(&desktop);
     let cfg_bg = Arc::clone(&config_state);
+    let cfg_path_bg = config_path.clone();
     let local_bg = Arc::clone(&local_node);
     let rects_bg = Arc::clone(&local_rects);
     let overshoot_bg = Arc::clone(&overshoot_limit);
@@ -2022,6 +2220,35 @@ fn main() {
                         unpark_cursor();
                         node_bg.revoke_focus(1).await;
                     }
+                    RawInputEvent::PauseHotkey => {
+                        let next = !node_bg.is_paused();
+                        node_bg.set_paused(next);
+                        if next {
+                            pending_move = None;
+                            pending_scroll = None;
+                            outgoing_overshoot = 0;
+                            unpark_cursor();
+                            node_bg.revoke_focus(1).await;
+                        }
+                        let is_vi = {
+                            let mut cfg_w = cfg_bg.write().await;
+                            if cfg_w.paused != next {
+                                cfg_w.paused = next;
+                                let _ = cfg_w.save_to(&cfg_path_bg);
+                            }
+                            cfg_w.language == Language::Vi
+                        };
+                        let menu_opt = pause_menu_bg.lock().ok().and_then(|g| g.clone());
+                        let tray_opt = tray_icon_bg.lock().ok().and_then(|g| g.clone());
+                        update_tray_visuals(tray_opt.as_ref(), menu_opt.as_ref(), next, false);
+                        if let Some(app_h) = app_handle_bg.lock().ok().and_then(|g| g.clone()) {
+                            show_status_osd(&app_h, next, is_vi);
+                        }
+                        std::thread::spawn(move || {
+                            let _ = post_local_service_pause(Some(next));
+                        });
+                        info!(paused = next, "Toggled Remote P2P pause state via hotkey");
+                    }
                     RawInputEvent::MouseButton { pressed: true, .. } if !is_suppressed => {
                         node_bg.preempt_if_controlled().await;
                     }
@@ -2118,17 +2345,12 @@ fn main() {
         }
     });
 
-    let pause_menu: Arc<std::sync::Mutex<Option<MenuItem<tauri::Wry>>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let pause_menu_setup = Arc::clone(&pause_menu);
-    let tray_icon: Arc<std::sync::Mutex<Option<TrayIcon<tauri::Wry>>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let tray_icon_setup = Arc::clone(&tray_icon);
     let cfg_tray = Arc::clone(&config_state);
     let cfg_path_tray = config_path.clone();
 
     let app_state = AppState {
         node: Arc::clone(&node),
+        hook_ctrl: Arc::clone(&hook_ctrl),
         desktop,
         local_node,
         local_rects,
@@ -2154,6 +2376,11 @@ fn main() {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.set_focus();
+            }
+
+            init_osd_window(app.handle());
+            if let Ok(mut g) = app_handle_setup.lock() {
+                *g = Some(app.handle().clone());
             }
 
             // Single-instance listener on 127.0.0.1:51997
@@ -2217,15 +2444,20 @@ fn main() {
                         let np2 = Arc::clone(&np);
                         let cfg2 = Arc::clone(&cfg_ev);
                         let cfg_path2 = cfg_path_ev.clone();
+                        let app_osd = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if next {
                                 np2.revoke_focus(1).await;
                             }
-                            let mut cfg_w = cfg2.write().await;
-                            if cfg_w.paused != next {
-                                cfg_w.paused = next;
-                                let _ = cfg_w.save_to(&cfg_path2);
-                            }
+                            let is_vi = {
+                                let mut cfg_w = cfg2.write().await;
+                                if cfg_w.paused != next {
+                                    cfg_w.paused = next;
+                                    let _ = cfg_w.save_to(&cfg_path2);
+                                }
+                                cfg_w.language == Language::Vi
+                            };
+                            show_status_osd(&app_osd, next, is_vi);
                         });
                         std::thread::spawn(move || {
                             let _ = post_local_service_pause(Some(next));
@@ -2252,9 +2484,11 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

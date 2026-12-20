@@ -321,6 +321,38 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
+        // Configurable Pause/Resume Hotkey checked BEFORE suppression (works local, remote, or paused)
+        if pressed || released {
+            let extended = (info.flags.0 & 0x01) != 0;
+            let hid_opt = if info.vkCode == 0x13 {
+                Some(0x48) // VK_PAUSE
+            } else {
+                win_scancode_to_hid(info.scanCode as u16, extended)
+            };
+            if let Some(hid) = hid_opt {
+                let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let meta = ((GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0)
+                    || ((GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0);
+                let mut swallow_hotkey = false;
+                HOOK_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        let (triggered, swallow) =
+                            st.ctrl.check_pause_hotkey(hid, pressed, ctrl, alt, shift, meta);
+                        if triggered {
+                            let _ = st.prod.push(RawInputEvent::PauseHotkey);
+                            st.ctrl.notify_input();
+                        }
+                        swallow_hotkey = swallow;
+                    }
+                });
+                if swallow_hotkey {
+                    return LRESULT(1);
+                }
+            }
+        }
+
         let mut suppress = false;
         let is_modifier_vk = matches!(
             info.vkCode,
@@ -966,6 +998,7 @@ pub fn win_scancode_to_hid(scan: u16, extended: bool) -> Option<u16> {
         (0x3B..=0x44, false) => Some(0x3A + (scan - 0x3B)), // F1..F10
         (0x57, false) => Some(0x44), // F11
         (0x58, false) => Some(0x45), // F12
+        (0x46, false) => Some(0x47), // ScrollLock
         (0x52, true) => Some(0x49),  // Insert
         (0x47, true) => Some(0x4A),  // Home
         (0x49, true) => Some(0x4B),  // PageUp
