@@ -299,9 +299,7 @@ extern "C" fn event_tap_callback(
                 ctx.ctrl
                     .check_pause_hotkey(hid, event_type == 10, ctrl, alt, shift, meta);
             if triggered {
-                if let Ok(mut p) = ctx.prod.try_lock() {
-                    let _ = p.push(RawInputEvent::PauseHotkey);
-                }
+                let _ = st.prod.push(RawInputEvent::PauseHotkey);
                 ctx.ctrl.notify_input();
             }
             if swallow {
